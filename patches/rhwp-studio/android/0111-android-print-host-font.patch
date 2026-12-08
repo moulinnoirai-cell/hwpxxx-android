@@ -1,5 +1,5 @@
 diff --git a/rhwp-studio/src/core/wasm-bridge.ts b/rhwp-studio/src/core/wasm-bridge.ts
-index 3a3e6da..909e95a 100644
+index 3a3e6da..41012f4 100644
 --- a/rhwp-studio/src/core/wasm-bridge.ts
 +++ b/rhwp-studio/src/core/wasm-bridge.ts
 @@ -1319,7 +1319,11 @@ export class WasmBridge {
@@ -15,3 +15,28 @@ index 3a3e6da..909e95a 100644
          return;
        }
        this.withHostPageFonts(pageNum, () => d.renderPageToCanvasFilteredWithProfile!(pageNum, canvas, scale, layerKind, profile));
+@@ -1621,20 +1625,21 @@ export class WasmBridge {
+     return this.withPortableMetrics(() => d.renderPageSvgWithProfile!(pageNum, profile));
+   }
+ 
+-  withPrintJobContext<T>(operation: () => T): T {
++  // [hwpxxx-android] 지연 렌더에서는 한 인쇄 작업의 파일명과 시각을 모든 쪽에 재사용한다.
++  withPrintJobContext<T>(operation: () => T, context?: { fileName: string; printedAt: Date }): T {
+     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
+     const doc = this.doc as unknown as {
+       setPrintJobContext?: (json?: string) => void;
+     };
+     if (!doc.setPrintJobContext) return operation();
+-    const time = new Date();
++    const time = context?.printedAt ?? new Date();
+     const offset = -time.getTimezoneOffset();
+     const digits = (value: number) => String(value).padStart(2, '0');
+     const local = new Date(time.getTime() + offset * 60_000).toISOString().slice(0, -1);
+     const zone = (offset < 0 ? '-' : '+') + digits(Math.floor(Math.abs(offset) / 60))
+       + ':' + digits(Math.abs(offset) % 60);
+     // 로드 경로와 편집기의 문서명은 유지하고 인쇄 바닥글에는 파일명만 넘긴다.
+-    const leaf = this.fileName.split(/[/\\]/).pop()?.replace(/\p{Cc}/gu, '') ?? '';
++    const leaf = (context?.fileName ?? this.fileName).split(/[/\\]/).pop()?.replace(/\p{Cc}/gu, '') ?? '';
+     const fileName = leaf.trim() ? Array.from(leaf).slice(0, 255).join('') : '문서.hwp';
+     doc.setPrintJobContext(JSON.stringify({ fileName, printedAt: local + zone }));
+     try {

@@ -21,21 +21,21 @@
   "androidPatchDir": "patches/rhwp-studio/android",
   "featurePatches": {
     "0001-hwpxxx-new-modules.patch": "8a7fe11d10dc23a31a0032f31c21163fc738ba4654767c20e6669ca6ddf90fb5",
-    "0002-hwpxxx-editor-hooks.patch": "9700f1fcd5e35b7eae4d5f79954ba06ce81c45db43b25d5ad1d8141695de1e54"
+    "0002-hwpxxx-editor-hooks.patch": "7cb514095aff409bcafcd1b52b3fb69ec9367b17012f04f07a49d2309257cdfe"
   },
   "androidPatches": {
     "0101-android-new-modules.patch": "635d150a01d18bb324773c2900ed8d1e0a3532088aa35cce053fa56b1674a5ed",
-    "0102-android-host-hooks.patch": "d248ced9321e307520489c0dffaf00e585482f81ec21dfed14f8a0d89a1761e9",
+    "0102-android-host-hooks.patch": "07ea884c5b22fd2a746b977f0197a28c1e42c9c51611b521eabbcd20be6ef141",
     "0103-android-composition-text-zoom.patch": "2b28167fc3f1aa6e3619c202210100e3ee49d5b89791aecbe272d53935ec62f4",
     "0104-android-host-font-scan-by-name.patch": "bb14789f4ddaa48759ed55bb98d556cfa2c0b6ab6ef4567226bf2ea716906724",
     "0105-android-doc-scrollbar.patch": "d7dd65a858e7241e8f01e3d0b38a8dd9a6fda01cd47f1e696e2209c7085cf84c",
     "0106-android-composition-baseline.patch": "9d36c8cba80c383353a6f4c0f51a5bc5e267ceba85d9ffabe8b2764a504062a2",
     "0107-android-find-all.patch": "cccba038b7579fa0ce870268e7eeffc19c24a3962e10cc558396e4d43ebf4c5f",
-    "0108-android-editor-input-batch.patch": "c0f113d2a120a27da6d817d105489cedff776a0b29ac3ed3a781438919a0908b",
+    "0108-android-editor-input-batch.patch": "a78f49148425e74cd9611b680750cb9b0d6e3cea45d8e80e3c978ec6b8cfdc2d",
     "0109-android-touch-editing.patch": "d3da990182ad2698b15df9a36cee9bb84c510cf3f7eddf72086610244925158d",
     "0110-android-external-pdf-open.patch": "15f73fb9404a29bb368c6ba61148e861c13cb331a2267569abad44df30c2f5fa",
-    "0111-android-print-host-font.patch": "8c74e029678226c64e9832eabde9f7e1d0bffdb8ea50207cb4979c0f76b4b0c3",
-    "0112-android-print-page-ranges.patch": "2f1e08ed77f01fdd27d16a2a209094a709da93174841481e9d9df81be64d7100"
+    "0111-android-print-host-font.patch": "c960860d757b20304ebcfd05de32256a43cce51ebdf5d8dd6ee52e1bae66bd0b",
+    "0112-android-print-page-ranges.patch": "c7cbdbb52949f9295aa015faa90b9366f35c07ff0b10b535e9f0dbbb9621d6d6"
   },
   "base": "/studio/",
   "output": "app/src/main/assets/studio",

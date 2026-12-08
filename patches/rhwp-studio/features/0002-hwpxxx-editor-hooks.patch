@@ -393,7 +393,7 @@ index 1e2a698..3e33504 100644
      this.compEl.textContent = text;
      this.compEl.style.display = 'block';
 diff --git a/rhwp-studio/src/engine/input-handler-keyboard.ts b/rhwp-studio/src/engine/input-handler-keyboard.ts
-index 75c9a55..842a92c 100755
+index 75c9a55..5631007 100755
 --- a/rhwp-studio/src/engine/input-handler-keyboard.ts
 +++ b/rhwp-studio/src/engine/input-handler-keyboard.ts
 @@ -1,9 +1,11 @@
@@ -578,36 +578,166 @@ index 75c9a55..842a92c 100755
      e.preventDefault();
      this._pendingChordG = true;
      return;
-@@ -2210,6 +2183,8 @@ export function extractHwpJsonModel(html: string): string | null {
-  * 호출한 쪽이 종전 HTML 경로로 되돌아가게 한다.
-  */
- function pasteHwpJsonModel(this: any, model: string, hasSelection: boolean): boolean {
-+  // [hwpxxx] 표 칸 안은 스냅샷에 들어가기 전에 HTML 경로로 넘긴다.
-+  if (this.cursor.getPosition().parentParaIndex !== undefined) return false;
+@@ -2164,10 +2137,12 @@ export function onPaste(this: any, e: ClipboardEvent): void {
+     // 기본 글꼴로 떨어지고 줄바꿈·쪽수가 어긋난다(표 셀 글자가 행 높이에 잘려 보이던 원인).
+     // 실패하면 조용히 종전 HTML 경로로 되돌아간다 — 워드·엑셀·파워포인트에는 이 주석이 없다.
+     const model = extractHwpJsonModel(html);
+-    if (model && pasteHwpJsonModel.call(this, model, hasSelection)) return;
+     // 한글은 그림을 HTML 에 file:/// 로만 적고 실제 픽셀은 같은 클립보드의
+     // text/rtf 안에 둔다. 그 경우에만 RTF 에서 그림을 꺼내 data URI 로 채운 뒤 붙여넣는다.
+     if (needsRtfImageInlining(html, rtf)) {
++      // [hwpxxx] 대체 HTML을 준비한 뒤 한 번만 편집한다. 기다리는 동안 대상이 바뀌었으면 취소한다.
++      const generation = this.wasm.documentGeneration;
++      const target = this.cursor.recoveryCheckpoint();
+       void (async () => {
+         let merged = html;
+         try {
+@@ -2175,11 +2150,12 @@ export function onPaste(this: any, e: ClipboardEvent): void {
+         } catch (error) {
+           console.warn('[paste] RTF 그림 삽입 실패 — 그림 없이 붙여넣기:', error);
+         }
+-        pasteExternalHtml.call(this, merged, text, hasSelection);
++        if (this.wasm.documentGeneration !== generation || !target.unchanged()) return;
++        pasteExternalHtml.call(this, merged, text, hasSelection, model);
+       })();
+       return;
+     }
+-    pasteExternalHtml.call(this, liftImagesToBlockLevel(html), text, hasSelection);
++    pasteExternalHtml.call(this, liftImagesToBlockLevel(html), text, hasSelection, model); // [hwpxxx]
+     return;
+   }
+ 
+@@ -2205,83 +2181,63 @@ export function extractHwpJsonModel(html: string): string | null {
+   return raw;
+ }
+ 
+-/**
+- * 문서 모델 붙여넣기. 코어가 이 경로를 못 다루면 false 를 돌려
+- * 호출한 쪽이 종전 HTML 경로로 되돌아가게 한다.
+- */
+-function pasteHwpJsonModel(this: any, model: string, hasSelection: boolean): boolean {
++/** [hwpxxx] 선택을 지운 본문 위치에서 문서 모델을 시도하고, 코어가 거절하면 HTML로 넘긴다. */
++function pasteHwpJsonModel(wasm: WasmBridge, p: DocumentPosition, model: string): DocumentPosition | null {
++  if (p.parentParaIndex !== undefined) return null;
    // 코어가 모르는 제어문자(누름틀 등)가 있으면 코어를 부르지 않는다 — 실패가 명령 오류
    // 경계를 거치는 동안 뒤이은 HTML 붙여넣기까지 거절돼 아무것도 붙지 않던 것.
    const unsupported = unsupportedHwpJsonControls(model);
-@@ -2223,14 +2198,16 @@ function pasteHwpJsonModel(this: any, model: string, hasSelection: boolean): boo
-       kind: 'snapshot',
-       operationType: 'pasteHwpJson',
-       operation: (wasm: WasmBridge) => {
+   if (unsupported === null || unsupported.length > 0) {
+     console.debug('[paste] 문서모델에 코어가 모르는 개체가 있어 HTML 경로로:', unsupported ?? 'JSON 아님');
+-    return false;
+-  }
+-  let ok = false;
+-  try {
+-    this.executeOperation({
+-      kind: 'snapshot',
+-      operationType: 'pasteHwpJson',
+-      operation: (wasm: WasmBridge) => {
 -        const p = this.cursor.getPosition();
 -        // 표 칸 안은 아직 HTML 경로가 담당한다(코어에 셀 진입점이 없다).
 -        if (p.parentParaIndex !== undefined) return undefined;
-         if (hasSelection) this.deleteSelection({ deferRecord: true });
-+        const p = this.cursor.getPosition();
-         const result = wasm.pasteHwpJson(p.sectionIndex, p.paragraphIndex, p.charOffset, model);
-         console.debug('[paste] pasteHwpJson 결과:', String(result).slice(0, 200));
-         const parsed = JSON.parse(result);
+-        if (hasSelection) this.deleteSelection({ deferRecord: true });
+-        const result = wasm.pasteHwpJson(p.sectionIndex, p.paragraphIndex, p.charOffset, model);
+-        console.debug('[paste] pasteHwpJson 결과:', String(result).slice(0, 200));
+-        const parsed = JSON.parse(result);
 -        if (!parsed.ok) return undefined;
-+        if (!parsed.ok) {
-+          // [hwpxxx] 본문에서 선택을 지운 경우 스냅샷을 복원한 뒤 HTML 경로로 넘긴다.
-+          if (hasSelection) throw new Error(parsed.error ?? '문서모델 붙여넣기 실패');
-+          return null;
-+        }
-         ok = true;
-         return positionAfterPasteResult(p, parsed);
-       },
+-        ok = true;
+-        return positionAfterPasteResult(p, parsed);
+-      },
+-    });
+-  } catch (error) {
+-    console.warn('[paste] 문서모델 붙여넣기 실패 — HTML 경로로 되돌아감:', error);
+-    return false;
++    return null;
+   }
+-  if (!ok) console.debug('[paste] 문서모델 경로 미적용 — HTML 경로로 되돌아감');
+-  return ok;
++  const result = wasm.pasteHwpJson(p.sectionIndex, p.paragraphIndex, p.charOffset, model);
++  console.debug('[paste] pasteHwpJson 결과:', String(result).slice(0, 200));
++  const parsed = JSON.parse(result);
++  return parsed.ok ? positionAfterPasteResult(p, parsed) : null;
+ }
+ 
+ /** jb: 외부 HTML 붙여넣기 본체 — 코어 정리 → pasteHtml → 실패 시 text/plain 폴백. */
+-function pasteExternalHtml(this: any, html: string, text: string, hasSelection: boolean): void {
+-  const htmlForCore = sanitizeOfficeHtmlForCore(html);
+-  console.debug(`[paste] HTML 붙여넣기 시작: 원본 ${html.length}자 → 정리 ${htmlForCore.length}자, img ${(htmlForCore.match(/<img\b/gi) ?? []).length}개`);
+-  let htmlPasted = false;
++function pasteExternalHtml(this: any, html: string, text: string, hasSelection: boolean, model: string | null): void {
++  let richPasted = false;
+   let selectionConsumed = false;
+-  try {
+-    this.executeOperation({ kind: 'snapshot', operationType: 'pasteHtml', operation: (wasm: WasmBridge) => {
+-      if (hasSelection) {
+-        this.deleteSelection({ deferRecord: true });
+-        selectionConsumed = true;
+-      }
+-      const p = this.cursor.getPosition();
+-      let result: string;
+-      if (isNestedCellPosition(p)) {
+-        result = wasm.pasteHtmlInCellByPath(
+-          p.sectionIndex, p.parentParaIndex!, JSON.stringify(p.cellPath), p.charOffset, htmlForCore,
+-        );
+-      } else if (p.parentParaIndex !== undefined) {
+-        result = wasm.pasteHtmlInCell(
+-          p.sectionIndex, p.parentParaIndex, p.controlIndex!,
+-          p.cellIndex!, p.cellParaIndex!, p.charOffset, htmlForCore,
+-        );
+-      } else {
+-        result = wasm.pasteHtml(p.sectionIndex, p.paragraphIndex, p.charOffset, htmlForCore);
+-      }
+-      const parsed = JSON.parse(result);
+-      console.debug('[paste] pasteHtml 결과:', String(result).slice(0, 200));
+-      if (parsed.ok) {
+-        htmlPasted = true;
+-        return positionAfterPasteResult(p, parsed);
+-      }
+-      console.warn('[paste] HTML 가져오기 거절(ok=false) — 텍스트로 폴백:', parsed.error ?? parsed);
+-      return p;
+-    }});
+-  } catch (error) {
+-    console.warn('[paste] HTML 붙여넣기 실패 — 텍스트로 폴백:', error);
+-  }
+-  if (!htmlPasted && text) {
++  this.executeOperation({ kind: 'snapshot', operationType: 'pasteHtml', operation: (wasm: WasmBridge) => {
++    if (hasSelection) {
++      this.deleteSelection({ deferRecord: true });
++      selectionConsumed = true;
++    }
++    const p = this.cursor.getPosition();
++    // [hwpxxx] ok:false는 같은 스냅샷 안에서 HTML을 시도할 수 있는 거절 응답이다.
++    const modelPosition = model ? pasteHwpJsonModel(wasm, p, model) : null;
++    if (modelPosition) {
++      richPasted = true;
++      return modelPosition;
++    }
++    const htmlForCore = sanitizeOfficeHtmlForCore(html);
++    console.debug(`[paste] HTML 붙여넣기 시작: 원본 ${html.length}자 → 정리 ${htmlForCore.length}자, img ${(htmlForCore.match(/<img\b/gi) ?? []).length}개`);
++    let result: string;
++    if (isNestedCellPosition(p)) {
++      result = wasm.pasteHtmlInCellByPath(
++        p.sectionIndex, p.parentParaIndex!, JSON.stringify(p.cellPath), p.charOffset, htmlForCore,
++      );
++    } else if (p.parentParaIndex !== undefined) {
++      result = wasm.pasteHtmlInCell(
++        p.sectionIndex, p.parentParaIndex, p.controlIndex!,
++        p.cellIndex!, p.cellParaIndex!, p.charOffset, htmlForCore,
++      );
++    } else {
++      result = wasm.pasteHtml(p.sectionIndex, p.paragraphIndex, p.charOffset, htmlForCore);
++    }
++    const parsed = JSON.parse(result);
++    console.debug('[paste] pasteHtml 결과:', String(result).slice(0, 200));
++    if (parsed.ok) {
++      richPasted = true;
++      return positionAfterPasteResult(p, parsed);
++    }
++    console.warn('[paste] HTML 가져오기 거절(ok=false) — 텍스트로 폴백:', parsed.error ?? parsed);
++    return p;
++  }});
++  if (!richPasted && text) {
+     pastePlainText.call(this, text, hasSelection && !selectionConsumed);
+   }
+ }
 diff --git a/rhwp-studio/src/engine/input-handler.ts b/rhwp-studio/src/engine/input-handler.ts
 index 4d6cc59..2ab39aa 100644
 --- a/rhwp-studio/src/engine/input-handler.ts
@@ -1389,6 +1519,132 @@ index 0000000..674a6a9
 +  const inaccessible = () => { throw new Error('storage unavailable'); };
 +  assert.equal(prefillMemoAuthor('', { getItem: inaccessible }), '');
 +  assert.doesNotThrow(() => rememberMemoAuthor('작성자', { setItem: inaccessible }));
++});
+diff --git a/rhwp-studio/tests/hwpxxx-paste-fallback.test.ts b/rhwp-studio/tests/hwpxxx-paste-fallback.test.ts
+new file mode 100644
+index 0000000..19badeb
+--- /dev/null
++++ b/rhwp-studio/tests/hwpxxx-paste-fallback.test.ts
+@@ -0,0 +1,120 @@
++// [hwpxxx] 실제 붙여넣기 분기와 SnapshotCommand를 실행하고 클립보드·WASM만 대역으로 둔다.
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { readFileSync } from 'node:fs';
++import { stripTypeScriptTypes } from 'node:module';
++import { unsupportedHwpJsonControls } from '../src/engine/hwpjson-paste-guard.ts';
++import { sanitizeOfficeHtmlForCore } from '../src/engine/office-html-sanitize.ts';
++import { liftImagesToBlockLevel, needsRtfImageInlining } from '../src/engine/office-clipboard-images.ts';
++
++const source = (name: string) => readFileSync(new URL('../src/engine/' + name, import.meta.url), 'utf8');
++const keyboard = source('input-handler-keyboard.ts');
++const commands = source('command.ts');
++
++function declaration(source: string, prefix: string): string {
++  const start = source.indexOf(prefix);
++  assert.notEqual(start, -1, prefix);
++  return source.slice(start, source.indexOf('\n}', start) + 2).replace(/^export /, '');
++}
++
++const dependencies = {
++  hasCurrentRhwpClipboardMarker: () => false,
++  liftImagesToBlockLevel,
++  needsRtfImageInlining,
++  unsupportedHwpJsonControls,
++  sanitizeOfficeHtmlForCore,
++};
++const pasteSource = [
++  declaration(commands, 'export class SnapshotCommand '),
++  declaration(keyboard, 'export function onPaste('),
++  declaration(keyboard, 'export function extractHwpJsonModel('),
++  ...['pasteHwpJsonModel', 'pasteExternalHtml', 'positionAfterPasteResult', 'isNestedCellPosition']
++    .map(name => declaration(keyboard, 'function ' + name + '(')),
++].join('\n');
++const { onPaste, SnapshotCommand } = new Function(
++  ...Object.keys(dependencies),
++  stripTypeScriptTypes(pasteSource, { mode: 'transform' }) + '\nreturn { onPaste, SnapshotCommand };',
++)(...Object.values(dependencies));
++
++function selectedText(options: { modelOk?: boolean; htmlOk?: boolean } = {}) {
++  const original = '앞원문뒤';
++  let content = original;
++  let position = { sectionIndex: 0, paragraphIndex: 1, charOffset: 3 };
++  const calls: string[] = [];
++  const history: InstanceType<typeof SnapshotCommand>[] = [];
++  const snapshots = new Map<number, string>();
++  let nextSnapshot = 0;
++  function insert(offset: number, text: string) {
++    assert.equal(offset, 1, '선택 시작 위치에서 붙여넣는다');
++    content = content.slice(0, offset) + text + content.slice(offset);
++    return JSON.stringify({ ok: true, charOffset: offset + text.length });
++  }
++  const rejected = JSON.stringify({ ok: false, error: '지원하지 않는 내용' });
++  const wasm = {
++    hasInternalClipboard: () => false,
++    pasteHwpJson: (_sec: number, _para: number, offset: number) => {
++      calls.push('model');
++      assert.equal(offset, 1);
++      return options.modelOk ? insert(offset, '모델') : rejected;
++    },
++    pasteHtml: (_sec: number, _para: number, offset: number, html: string) => {
++      calls.push('html');
++      assert.equal(html, '<p>서식</p>');
++      return options.htmlOk ? insert(offset, '서식') : rejected;
++    },
++    saveSnapshot: () => { snapshots.set(++nextSnapshot, content); return nextSnapshot; },
++    restoreSnapshot: (id: number) => { content = snapshots.get(id)!; },
++    discardSnapshot: (id: number) => { snapshots.delete(id); },
++  };
++  const handler = {
++    active: true,
++    wasm,
++    cursor: {
++      getPosition: () => position,
++      hasSelection: () => true,
++      isInHeaderFooter: () => false,
++      isInPictureObjectSelection: () => false,
++      isInTableObjectSelection: () => false,
++    },
++    deleteSelection: (options: { deferRecord: boolean }) => {
++      assert.deepEqual(options, { deferRecord: true });
++      calls.push('delete');
++      content = '앞뒤';
++      position = { ...position, charOffset: 1 };
++    },
++    executeOperation: ({ kind, operationType, operation }: any) => {
++      assert.equal(kind, 'snapshot');
++      const command = new SnapshotCommand(operationType, position, position, operation);
++      position = command.execute(wasm);
++      if (!command.isNoOp()) history.push(command);
++    },
++  };
++  return {
++    original, calls, history, content: () => content,
++    paste(html: string, plain = '') {
++      onPaste.call(handler, {
++        preventDefault() {},
++        clipboardData: { getData: (type: string) => type === 'text/html' ? html : type === 'text/plain' ? plain : '' },
++      });
++    },
++    undo() { history.pop()!.undo(wasm); },
++  };
++}
++
++const hwpHtml = '<p>서식</p><!--[data-hwpjson]{}-->';
++test('선택 위 문서 모델 붙여넣기가 거절되면 같은 스냅샷에서 HTML로 치환한다', () => {
++  const doc = selectedText({ htmlOk: true });
++  doc.paste(hwpHtml);
++  assert.deepEqual(doc.calls, ['delete', 'model', 'html']);
++  assert.equal(doc.content(), '앞서식뒤');
++  assert.equal(doc.history.length, 1);
++  doc.undo();
++  assert.equal(doc.content(), doc.original);
++});
++
++test('문서 모델 붙여넣기가 성공하면 HTML을 가져오지 않는다', () => {
++  const doc = selectedText({ modelOk: true, htmlOk: true });
++  doc.paste(hwpHtml);
++  assert.deepEqual(doc.calls, ['delete', 'model']);
++  assert.equal(doc.content(), '앞모델뒤');
 +});
 diff --git a/rhwp-studio/tests/responsive-toolbar-layout.test.ts b/rhwp-studio/tests/responsive-toolbar-layout.test.ts
 index effe38f..d3cd3db 100644
