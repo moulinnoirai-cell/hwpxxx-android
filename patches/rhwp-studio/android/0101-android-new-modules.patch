@@ -1858,10 +1858,10 @@ index 0000000..bbda6cd
 +});
 diff --git a/rhwp-studio/tests/hwpxxx-android-host.test.ts b/rhwp-studio/tests/hwpxxx-android-host.test.ts
 new file mode 100644
-index 0000000..ae9a100
+index 0000000..f0e5a9f
 --- /dev/null
 +++ b/rhwp-studio/tests/hwpxxx-android-host.test.ts
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,155 @@
 +// [hwpxxx-android] 셸 통합면(android-host)과 저장 검증(android-save-verify) 시험.
 +// 저장 검증은 이 빌드의 실제 Android 코어(`../pkg/rhwp.js`, `rhwp_bg.wasm`)로 문서를 열고 내보내 다시 비교한다.
 +import test from 'node:test';
@@ -2004,7 +2004,17 @@ index 0000000..ae9a100
 +  const live = new Doc(sample('biz_plan.hwp'));
 +  const ex = live.exportHwpxWithReport(); const bytes = ex.takeBytes(); ex.free();
 +  const reopened = new Doc(bytes);
-+  assert.throws(() => verifyReopenedDocument(live, reopened, bytes.length), /서식/);
++  verifyReopenedDocument(live, reopened, bytes.length, { crossFormat: true });
++
++  // 엔진이 실제 변환에서 같은 기본값으로 정규화해도 비교 정책을 시험한다.
++  const readParagraph = reopened.getParaPropertiesAt.bind(reopened);
++  const liveUnit = JSON.parse(live.getParaPropertiesAt(0, 0)).englishBreakUnit;
++  reopened.getParaPropertiesAt = (section, paragraph) => {
++    const props = JSON.parse(readParagraph(section, paragraph));
++    if (section === 0 && paragraph === 0) props.englishBreakUnit = liveUnit === 0 ? 1 : 0;
++    return JSON.stringify(props);
++  };
++  assert.throws(() => verifyReopenedDocument(live, reopened, bytes.length), /문단 서식/);
 +  verifyReopenedDocument(live, reopened, bytes.length, { crossFormat: true });
 +});
 diff --git a/rhwp-studio/tests/hwpxxx-android-no-local-font-prompt.test.ts b/rhwp-studio/tests/hwpxxx-android-no-local-font-prompt.test.ts

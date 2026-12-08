@@ -1,8 +1,8 @@
 diff --git a/rhwp-studio/src/core/wasm-bridge.ts b/rhwp-studio/src/core/wasm-bridge.ts
-index a51b529..475b387 100644
+index 3a3e6da..909e95a 100644
 --- a/rhwp-studio/src/core/wasm-bridge.ts
 +++ b/rhwp-studio/src/core/wasm-bridge.ts
-@@ -1387,7 +1387,11 @@ export class WasmBridge {
+@@ -1319,7 +1319,11 @@ export class WasmBridge {
      };
      if (typeof d.renderPageToCanvasFilteredWithProfile === 'function') {
        if (profile === 'print') {

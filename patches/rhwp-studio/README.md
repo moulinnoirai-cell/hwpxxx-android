@@ -7,8 +7,8 @@ rHWP는 MIT 라이선스이며 빌드 결과에 `LICENSE-rhwp.txt`, `THIRD_PARTY
 
 | 패치 | 내용 |
 |---|---|
-| `features/0001-hwpxxx-new-modules.patch` | 편집기 기능의 새 파일: 메모(패널·표식·명령), 모양 복사 대화상자(연속 적용), 줄 단위 재배치, 단축키 보조(`chord-map`, 툴팁), 조합 오버레이 글꼴(`composition-font`), 성능 계측(`perf-probe`), 시험 |
-| `features/0002-hwpxxx-editor-hooks.patch` | 위 기능을 본가에 잇는 얇은 연결: 단축키(한글 조합 중 Ctrl+Enter 포함), 툴바(형광펜 분할 단추 포함), 입력 처리, 쪽·단 나누기 본문 한정, 메모·글자·문단 대화상자, 번역 문구 |
+| `features/0001-hwpxxx-new-modules.patch` | 편집기 기능의 새 파일: 모양 복사 대화상자(연속 적용), 줄 정보 없는 HWPX 열기 보정(`lineseg-autoreflow`), 단축키 보조(`chord-map`, 툴팁), 조합 오버레이 글꼴(`composition-font`), 입력 지연 메모(`signature-memo`), 성능 계측(`perf-probe`), 시험. 메모는 v0.9.2부터 본가 기능(명령·여백 패널·목록 대화상자)을 그대로 씀 |
+| `features/0002-hwpxxx-editor-hooks.patch` | 위 기능을 본가에 잇는 얇은 연결: 단축키(한글 조합 중 Ctrl+Enter 포함), 툴바(형광펜 분할 단추·메모 단추 포함), 입력 처리, 쪽·단 나누기 본문 한정, 메모 작성자 기억(본가 메모 창의 빈 작성자 칸을 마지막 작성자로 채움, `src/hwpxxx/memo-author.ts`), 글자·문단 대화상자, 번역 문구 |
 | `android/0101-android-new-modules.patch` | Android 셸 연동 새 파일: 호스트 계약·저장 검증·인쇄·상태·복구 봉투 포장, 시험 |
 | `android/0102-android-host-hooks.patch` | Android 연결: 저장 실패 시 닫힘, 비공개 복구 저장소, 최근 문서·이력, 가져온 글꼴, 오프라인 빌드(PWA 제외) |
 | `android/0103-android-composition-text-zoom.patch` | 한글 조합 오버레이 크기: 시스템 글자 크기(WebView textZoom)가 DOM 글자에만 걸려 조합 중 글자가 본문보다 크게 보이던 것을 보정 |

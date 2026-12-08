@@ -1,8 +1,8 @@
 diff --git a/rhwp-studio/src/command/commands/file.ts b/rhwp-studio/src/command/commands/file.ts
-index 0fc0ccb..30ba0a1 100644
+index 0d17a7a..d6bb8ac 100644
 --- a/rhwp-studio/src/command/commands/file.ts
 +++ b/rhwp-studio/src/command/commands/file.ts
-@@ -799,9 +799,9 @@ async function runAndroidPrint(services: CommandServices, intent: 'print' | 'pdf
+@@ -851,9 +851,9 @@ async function runAndroidPrint(services: CommandServices, intent: 'print' | 'pdf
        signal: controller.signal,
        isCurrent: () => services.documentState.getRevision() === revision,
      });

@@ -1,16 +1,16 @@
 diff --git a/rhwp-studio/src/engine/input-handler.ts b/rhwp-studio/src/engine/input-handler.ts
-index e1e8cdc..303b523 100644
+index 87087a5..8e94e0c 100644
 --- a/rhwp-studio/src/engine/input-handler.ts
 +++ b/rhwp-studio/src/engine/input-handler.ts
-@@ -66,6 +66,7 @@ import { CellBlockLetterImeGuard } from '@/command/contextual-shortcut';
- import { DEFAULT_FORMAT_COPY_OPTIONS, type FormatCopyOptions } from '@/ui/format-copy-dialog';
- import { compositionCssFont, compositionWidthRatio, compositionOverlayTail } from '@/hwpxxx/composition-font';
- import { installClickSelection } from '@/hwpxxx/select-by-click';
-+import { installTouchEditing } from '@/hwpxxx/touch-editing';
+@@ -67,6 +67,7 @@ import { CellBlockLetterImeGuard } from '@/command/contextual-shortcut';
+ import { DEFAULT_FORMAT_COPY_OPTIONS, type FormatCopyOptions } from '@/ui/format-copy-dialog'; // [hwpxxx]
+ import { compositionCssFont, compositionOverlayTail, compositionWidthRatio } from '@/hwpxxx/composition-font'; // [hwpxxx]
+ import { installClickSelection } from '@/hwpxxx/select-by-click'; // [hwpxxx]
++import { installTouchEditing } from '@/hwpxxx/touch-editing'; // [hwpxxx]
  import { ImeNavigationGuard } from './ime-navigation-guard';
+ import { atOtherSelectedField, fieldInfoAt, selectedFieldAt, type F11Field } from './control-place';
  
- const SVG_NS = 'http://www.w3.org/2000/svg';
-@@ -388,6 +389,7 @@ export class InputHandler {
+@@ -371,6 +372,7 @@ export class InputHandler {
  
    // 마우스 드래그 선택 상태
    private isDragging = false;
@@ -18,7 +18,7 @@ index e1e8cdc..303b523 100644
    private dragRafId = 0; // requestAnimationFrame throttle용
    private dragAutoScrollRafId = 0;
    private dragLastClientX = 0;
-@@ -707,6 +709,7 @@ export class InputHandler {
+@@ -699,6 +701,7 @@ export class InputHandler {
      container.addEventListener('mousedown', this.onClickBound);
      container.addEventListener('dblclick', this.onDblClickBound);
      installClickSelection(this, container); // [hwpxxx] 두 번 누르면 낱말, 세 번 누르면 문단 블록
@@ -26,7 +26,7 @@ index e1e8cdc..303b523 100644
      container.addEventListener('contextmenu', this.onContextMenuBound);
      container.addEventListener('mousemove', this.onMouseMoveBound);
      this.textarea.addEventListener('keydown', this.onKeyDownBound);
-@@ -4880,6 +4883,7 @@ export class InputHandler {
+@@ -4929,6 +4932,7 @@ export class InputHandler {
      this.textarea.remove();
      this.caret.dispose();
      this.fieldMarker.dispose();
@@ -462,7 +462,7 @@ index 0000000..b703cc4
 +  }
 +}
 diff --git a/rhwp-studio/src/view/ruler.ts b/rhwp-studio/src/view/ruler.ts
-index e5ac2ed..2215403 100644
+index b7a2361..a1b7c70 100644
 --- a/rhwp-studio/src/view/ruler.ts
 +++ b/rhwp-studio/src/view/ruler.ts
 @@ -35,6 +35,8 @@ const MARKER_SIZE = 6;
@@ -474,7 +474,7 @@ index e5ac2ed..2215403 100644
  
  
  interface RulerPalette {
-@@ -146,6 +148,9 @@ export class Ruler {
+@@ -148,6 +150,9 @@ export class Ruler {
        if (this.isDragPointer(e)) this.cancelPinDrag();
      };
      this.onPinDragBlurBound = () => this.cancelPinDrag();
@@ -484,7 +484,7 @@ index e5ac2ed..2215403 100644
      this.hCanvas.addEventListener('pointerdown', this.onHPinDownBound);
      this.hCanvas.addEventListener('pointermove', this.onHPinHoverBound);
      this.vCanvas.addEventListener('pointerdown', this.onVPinDownBound);
-@@ -313,13 +318,18 @@ export class Ruler {
+@@ -333,13 +338,18 @@ export class Ruler {
      this.scheduleUpdate();
    }
  
@@ -506,7 +506,7 @@ index e5ac2ed..2215403 100644
    }
  
    private beginPinDrag(e: PointerEvent, canvas: HTMLCanvasElement): void {
-@@ -343,8 +353,9 @@ export class Ruler {
+@@ -363,8 +373,9 @@ export class Ruler {
      const rect = this.hCanvas.getBoundingClientRect();
      const x = e.clientX - rect.left;
      const y = e.clientY - rect.top;
@@ -517,7 +517,7 @@ index e5ac2ed..2215403 100644
      );
      if (!hit) return;
      this.hDrag = { kind: hit.kind, pageIdx: this.hPageIdx, x, startX: x };
-@@ -397,7 +408,8 @@ export class Ruler {
+@@ -417,7 +428,8 @@ export class Ruler {
    private onVPinDown(e: PointerEvent): void {
      if (!this.canStartPinDrag(e)) return;
      const y = e.clientY - this.vCanvas.getBoundingClientRect().top;
