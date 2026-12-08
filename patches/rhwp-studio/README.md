@@ -26,7 +26,7 @@ rHWP는 MIT 라이선스이며 빌드 결과에 `LICENSE-rhwp.txt`, `THIRD_PARTY
 
 - 본가 rHWP v0.9.2 커밋 `c5208776a4d6c53eb228ad240a5253f79934eb19` (엔진 락 `config/android-engine.json`과 같아야 함)
 - `featurePatches` / `androidPatches`: 패치 파일 이름과 SHA-256 (목록과 파일이 어긋나면 빌드·게이트가 실패)
-- `sourcePaths`: 빌드에 쓰는 본가 경로(`rhwp-studio`, `rhwp-shared`, `vendor/npm/ajv`(`package.json` 의 `file:` 의존성), `src/renderer/square_gradient.sksl`, 글꼴·로고·라이선스)
+- `sourcePaths`: 빌드에 쓰는 본가 경로(`rhwp-studio`, `rhwp-shared`, `vendor/npm/ajv`(`package.json` 의 `file:` 의존성), `npm/editor`(v0.9.2부터 편집기가 가져다 쓰는 저장 계약), `src/renderer/square_gradient.sksl`, 글꼴·로고·라이선스)
 - `packageLockSha256`: `rhwp-studio/package-lock.json` 해시 (`npm ci`로만 설치)
 - `env`: `RHWP_WITHOUT_HWPCTRL=1`, `RHWP_DISABLE_EXTERNAL_WEBFONTS=1`, `RHWP_DISABLE_PWA=1`, **`RHWP_WITHOUT_AI=1`**(AI 도우미·외부 전송 없음)
 - `base`: `/studio/`, `csp`: `MainActivity`가 보내는 헤더와 같은 엄격한 정책(`unsafe-eval` 없음, `wasm-unsafe-eval`만). `tests/studio-build.test.mjs`가 둘이 같음을 검사

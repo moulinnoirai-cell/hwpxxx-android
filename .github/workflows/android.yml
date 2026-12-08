@@ -60,6 +60,7 @@ jobs:
           sparse-checkout: |
             rhwp-studio
             rhwp-shared
+            npm/editor
             data
             mydocs/manual
             mydocs/tech

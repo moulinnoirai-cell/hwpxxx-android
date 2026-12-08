@@ -9,6 +9,7 @@
     "rhwp-studio",
     "rhwp-shared",
     "vendor/npm/ajv",
+    "npm/editor",
     "src/renderer/square_gradient.sksl",
     "assets/fonts",
     "assets/logo",
