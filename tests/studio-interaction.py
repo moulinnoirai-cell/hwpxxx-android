@@ -241,7 +241,8 @@ async ({face, probe, referenceFamily}) => {
   // ---- 5. limits via a fake bridge (no WASM needed) ----
   const fake = (overrides = {}) => ({pageCount: 3, documentGeneration: 1, prepareCanvasMetrics: async () => false, getPageInfo: () => ({width: 794, height: 1123}),
     getPageSourceImageKeys: () => '{"cacheable":true,"keys":[]}', renderPageToCanvasFiltered: (p, canvas, scale) => { canvas.width = Math.ceil(794 * scale); canvas.height = Math.ceil(1123 * scale); const c = canvas.getContext('2d'); c.fillStyle = '#fff'; c.fillRect(0, 0, canvas.width, canvas.height); c.fillStyle = '#000'; c.fillRect(10, 10, 50, 50); },
-    getShowParagraphMarks: () => false, setShowParagraphMarks() {}, getShowControlCodes: () => false, setShowControlCodes() {}, getShowTransparentBorders: () => false, setShowTransparentBorders() {}, ...overrides});
+    getShowParagraphMarks: () => false, setShowParagraphMarks() {}, getShowControlCodes: () => false, setShowControlCodes() {}, getShowTransparentBorders: () => false, setShowTransparentBorders() {},
+    fileName: '시험.hwp', withPortableMetrics: operation => operation(), withPrintJobContext: operation => operation(), ...overrides});  // v0.9.2: 쪽 수·쪽 정보·그리기를 같은 인쇄 배치에서
   const longJob = await print.prepareAndroidPrintJob(fake({pageCount: 121}));
   check('page 121 renders on demand', longJob.pageCount === 121 && (await longJob.renderPage(120)).png.length > 8, longJob.pageCount);
   const half = print.printRasterScale(794, 1123, {widthPt: 400, heightPt: 500, dpi: 144});

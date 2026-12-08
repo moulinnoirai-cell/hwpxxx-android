@@ -1,9 +1,14 @@
 diff --git a/rhwp-studio/src/hwpxxx/doc-scrollbar.ts b/rhwp-studio/src/hwpxxx/doc-scrollbar.ts
 new file mode 100644
-index 0000000..908a47d
+index 0000000..d42d286
 --- /dev/null
 +++ b/rhwp-studio/src/hwpxxx/doc-scrollbar.ts
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,207 @@
++import type { EventBus } from '../core/event-bus.ts';
++import type { CursorRect } from '../core/types.ts';
++import type { WasmBridge } from '../core/wasm-bridge.ts';
++import type { CanvasView } from '../view/canvas-view.ts';
++
 +/**
 + * [hwpxxx] 문서 영역 오른쪽의 항상 보이는 세로 스크롤바.
 + *
@@ -18,6 +23,12 @@ index 0000000..908a47d
 +  pageLabel?: () => string;
 +  /** 문서 내용(`#scroll-content`) 안에서 길에 표시할 요소들: 선택자와, 표시에 붙일 클래스(색 구분). 뒤에 적은 종류가 위에 그려진다. */
 +  marks?: ReadonlyArray<{ selector: string; className?: string }>;
++  /** 메모 본문 좌표는 여백 패널의 표시 여부나 현재 보이는 쪽에 관계없이 사용한다. */
++  memoMarks?: {
++    wasm: Pick<WasmBridge, 'documentGeneration' | 'getMemos' | 'getMemoTarget' | 'pageCount'>;
++    view: Pick<CanvasView, 'getViewportManager' | 'getVirtualScroll'>;
++    eventBus: EventBus;
++  };
 +}
 +
 +export const MAX_TRACK_MARKS = 200;
@@ -89,10 +100,29 @@ index 0000000..908a47d
 +  let marksStale = true;
 +  let drag: { pointerId: number; grab: number } | null = null;
 +  const content = container.querySelector<HTMLElement>('#scroll-content');
++  const memoSource = options.memoMarks;
++  let memoRects: CursorRect[] | undefined;
++  let memoGeneration = -1;
++  function memoPositions(): number[] {
++    if (!memoSource || !memoSource.wasm.pageCount) return [];
++    const { wasm, view } = memoSource;
++    if (!memoRects || memoGeneration !== wasm.documentGeneration) {
++      memoGeneration = wasm.documentGeneration;
++      memoRects = wasm.getMemos().flatMap(memo => {
++        if (memo.parentId !== null) return [];
++        const target = wasm.getMemoTarget(memo);
++        return target ? [target.rect] : [];
++      });
++    }
++    const zoom = view.getViewportManager().getZoom();
++    const virtual = view.getVirtualScroll();
++    return memoRects.map(rect => (content?.offsetTop ?? 0) + virtual.getPageOffset(rect.pageIndex) + rect.y * zoom);
++  }
 +  const renderMarks = () => {
 +    marksStale = false;
 +    const top = content?.getBoundingClientRect().top ?? 0;
-+    const wanted: Array<{ offset: number; className: string }> = [];
++    const wanted = trackMarkOffsets(memoPositions(), container.scrollHeight, track.clientHeight)
++      .map(offset => ({ offset, className: '' }));
 +    for (const kind of content ? options.marks ?? [] : []) {
 +      const found = Array.from(content!.querySelectorAll<HTMLElement>(kind.selector));
 +      // 문서 내용 위쪽에서 잰 위치: 스크롤 위치와 무관하다.
@@ -125,6 +155,11 @@ index 0000000..908a47d
 +  };
 +  const schedule = () => { if (!frame) frame = requestAnimationFrame(render); };
 +  const scheduleMarks = () => { marksStale = true; schedule(); };
++  const stopMemoUpdates = memoSource ? [
++    ...['document-view-loaded', 'document-changed', 'document-mutated', 'document-view-changed', 'document-layout-refreshed']
++      .map(event => memoSource.eventBus.on(event, () => { memoRects = undefined; scheduleMarks(); })),
++    memoSource.eventBus.on('zoom-changed', scheduleMarks),
++  ] : [];
 +
 +  const moveTo = (clientY: number, grab: number) => {
 +    const top = track.getBoundingClientRect().top;
@@ -169,6 +204,7 @@ index 0000000..908a47d
 +    if (frame) cancelAnimationFrame(frame);
 +    observer?.disconnect();
 +    mutations?.disconnect();
++    for (const stop of stopMemoUpdates) stop();
 +    container.removeEventListener('scroll', schedule);
 +    window.removeEventListener('resize', scheduleMarks);
 +    track.remove();
@@ -176,27 +212,31 @@ index 0000000..908a47d
 +  };
 +}
 diff --git a/rhwp-studio/src/main.ts b/rhwp-studio/src/main.ts
-index 0ec5bb4..4893fb8 100644
+index 336fc3d..2554226 100644
 --- a/rhwp-studio/src/main.ts
 +++ b/rhwp-studio/src/main.ts
-@@ -35,6 +35,8 @@ import { PluginHostRegistry } from '@/plugin/host';
+@@ -35,6 +35,8 @@ import type { ChromeVisibility } from '@/automation/types';
+ import { PluginHostRegistry } from '@/plugin/host';
  import type { StudioPlugin } from '@/plugin/types';
  import { CommandDispatcher } from '@/command/dispatcher';
- import { installMemoMarks } from '@/hwpxxx/memo-marks';
 +import { installDocScrollbar } from '@/hwpxxx/doc-scrollbar';
 +import '@/styles/hwpxxx-scrollbar.css';
  import type { EditorContext, CommandServices, EditorEditMode } from '@/command/types';
  import { defaultShortcuts, matchShortcut } from '@/command/shortcut-map';
  import { handleDocumentSelectAllShortcut, isTextEditingTarget } from '@/command/document-shortcut-guard';
-@@ -1137,6 +1139,8 @@ function setupFileInput(): void {
- 
-   // 드래그 앤 드롭 지원 (scroll-container 영역)
-   const container = document.getElementById('scroll-container')!;
-+  // [hwpxxx] 문서 영역 오른쪽의 항상 보이는 세로 스크롤바: 끄는 동안 상태 표시줄과 같은 쪽 표시, 길 위에 메모 자리·모두 찾기 자리
-+  installDocScrollbar(container, { pageLabel: () => sbPage().textContent ?? '', marks: [{ selector: '.hwpxxx-memo-box' }, { selector: '.hwpxxx-find-hit', className: 'find' }] });
-   container.addEventListener('dragover', (e) => {
-     e.preventDefault();
-     container.classList.add('drag-over');
+@@ -798,6 +800,12 @@ async function initialize(): Promise<void> {
+     );
+     installMemoMarkers(container, canvasView, wasm, eventBus,
+       (memoId, compose) => dispatcher.dispatch('insert:comment', { memoId, compose }));
++    // [hwpxxx] 문서 세로 스크롤바에 메모 위치와 모두 찾기 결과를 표시한다.
++    installDocScrollbar(container, {
++      pageLabel: () => sbPage().textContent ?? '',
++      memoMarks: { wasm, view: canvasView, eventBus },
++      marks: [{ selector: '.hwpxxx-find-hit', className: 'find' }],
++    });
+     installInputPerfProbes(inputHandler as unknown as Record<string, any>); // [hwpxxx] 입력 경로 시간 계측(숫자만, 기록·전송 없음)
+     inputHandler.configureCommandErrors({
+       isDirty: () => documentState.isDirty(),
 diff --git a/rhwp-studio/src/styles/hwpxxx-scrollbar.css b/rhwp-studio/src/styles/hwpxxx-scrollbar.css
 new file mode 100644
 index 0000000..e55b2e5
@@ -259,10 +299,10 @@ index 0000000..e55b2e5
 +@media print { .hwpxxx-vscroll { display: none !important; } body.hwpxxx-vscroll-on #scroll-container { margin-right: 0; } }
 diff --git a/rhwp-studio/tests/hwpxxx-doc-scrollbar.test.ts b/rhwp-studio/tests/hwpxxx-doc-scrollbar.test.ts
 new file mode 100644
-index 0000000..af4b24c
+index 0000000..e9588ff
 --- /dev/null
 +++ b/rhwp-studio/tests/hwpxxx-doc-scrollbar.test.ts
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,72 @@
 +// [hwpxxx] 문서 영역의 항상 보이는 세로 스크롤바: 손잡이 위치 계산과 편집기 연결.
 +import test from 'node:test';
 +import assert from 'node:assert/strict';
@@ -307,7 +347,7 @@ index 0000000..af4b24c
 +});
 +
 +test('편집기가 문서 영역에 스크롤바를 붙이고, 기본 세로 스크롤바 자리를 비운다', () => {
-+  assert.match(source('main.ts'), /installDocScrollbar\(container, \{ pageLabel: \(\) => sbPage\(\)\.textContent \?\? '', marks: \[\{ selector: '\.hwpxxx-memo-box' \}, \{ selector: '\.hwpxxx-find-hit', className: 'find' \}\] \}\)/);
++  assert.match(source('main.ts'), /installDocScrollbar\(container, \{[\s\S]*?memoMarks: \{ wasm, view: canvasView, eventBus \},\s*marks: \[\{ selector: '\.hwpxxx-find-hit', className: 'find' \}\]/);
 +  const css = source('styles/hwpxxx-scrollbar.css');
 +  assert.match(css, /body\.hwpxxx-vscroll-on #scroll-container \{ margin-right: 16px; \}/);
 +  assert.match(css, /\.hwpxxx-vscroll \{[^}]*width: 16px;/);
@@ -328,9 +368,10 @@ index 0000000..af4b24c
 +  assert.equal(trackMarkOffsets(many, 500000, 100003).length, MAX_TRACK_MARKS);
 +});
 +
-+test('끄는 동안에만 쪽 표시를 띄우고, 메모 요소가 바뀌면 표시를 다시 놓는다', () => {
++test('끄는 동안에만 쪽 표시를 띄우고, 본가 메모 API 좌표를 사용한다', () => {
 +  const code = source('hwpxxx/doc-scrollbar.ts');
 +  assert.match(code, /const label = drag && g\.size > 0 \? \(options\.pageLabel\?\.\(\) \?\? ''\)\.trim\(\) : '';/);
++  assert.match(code, /wasm\.getMemos\(\)\.flatMap[\s\S]*?wasm\.getMemoTarget\(memo\)/);
 +  assert.match(code, /mutations\?\.observe\(content, \{ childList: true, subtree: true \}\)/);
 +  assert.match(source('styles/hwpxxx-scrollbar.css'), /\.hwpxxx-vscroll-marks \{[^}]*pointer-events: none;/);
 +});

@@ -1,7 +1,7 @@
 {
   "upstream": "https://github.com/edwardkim/rhwp",
-  "commit": "981ce66b4183b13c1a3b5907e04a8969c8c42034",
-  "version": "0.9.1",
+  "commit": "c5208776a4d6c53eb228ad240a5253f79934eb19",
+  "version": "0.9.2",
   "rust": "nightly-2026-02-01",
   "wasmBindgen": "0.2.127",
   "rustFlags": "-Ctarget-cpu=mvp",

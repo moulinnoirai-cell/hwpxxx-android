@@ -1,14 +1,14 @@
 # Studio 프런트엔드 패치 (Android 편집기)
 
-Android 앱의 문서 편집 화면은 본가 **rhwp-studio**(rHWP v0.9.1) 위에 hwpxxx 패치를 얹은 것입니다. 이 저장소가 패치 시리즈 전체를 가지고 있으며
+Android 앱의 문서 편집 화면은 본가 **rhwp-studio**(rHWP v0.9.2) 위에 hwpxxx 패치를 얹은 것입니다. 이 저장소가 패치 시리즈 전체를 가지고 있으며
 (PC판은 따라가지 않습니다) 빌드 결과는 넣지 않습니다. 결과물은 `app/src/main/assets/studio/`(`.gitignore`)에 생깁니다.
 원칙: 본가와 겹치는 동작은 본가를 따르고, hwpxxx 고유 기능만 얹습니다. 새 기능은 가능하면 새 파일(`src/hwpxxx/…`)에 두고 본가 파일에는 얇은 연결만 남깁니다.
 rHWP는 MIT 라이선스이며 빌드 결과에 `LICENSE-rhwp.txt`, `THIRD_PARTY_LICENSES-rhwp.md`, `licenses/*`(번들된 npm 패키지)를 함께 싣습니다.
 
 | 패치 | 내용 |
 |---|---|
-| `features/0001-hwpxxx-new-modules.patch` | 편집기 기능의 새 파일: 메모(패널·표식·명령), 모양 복사 대화상자(연속 적용), 줄 단위 재배치, 단축키 보조(`chord-map`, 툴팁), 조합 오버레이 글꼴(`composition-font`), 성능 계측(`perf-probe`), 시험 |
-| `features/0002-hwpxxx-editor-hooks.patch` | 위 기능을 본가에 잇는 얇은 연결: 단축키(한글 조합 중 Ctrl+Enter 포함), 툴바(형광펜 분할 단추 포함), 입력 처리, 쪽·단 나누기 본문 한정, 메모·글자·문단 대화상자, 번역 문구 |
+| `features/0001-hwpxxx-new-modules.patch` | 편집기 기능의 새 파일: 모양 복사 대화상자(연속 적용), 줄 정보 없는 HWPX 열기 보정(`lineseg-autoreflow`), 단축키 보조(`chord-map`, 툴팁), 조합 오버레이 글꼴(`composition-font`), 입력 지연 메모(`signature-memo`), 성능 계측(`perf-probe`), 시험. 메모는 v0.9.2부터 본가 기능(명령·여백 패널·목록 대화상자)을 그대로 씀 |
+| `features/0002-hwpxxx-editor-hooks.patch` | 위 기능을 본가에 잇는 얇은 연결: 단축키(한글 조합 중 Ctrl+Enter 포함), 툴바(형광펜 분할 단추·메모 단추 포함), 입력 처리, 쪽·단 나누기 본문 한정, 메모 작성자 기억(본가 메모 창의 빈 작성자 칸을 마지막 작성자로 채움, `src/hwpxxx/memo-author.ts`), 글자·문단 대화상자, 번역 문구 |
 | `android/0101-android-new-modules.patch` | Android 셸 연동 새 파일: 호스트 계약·저장 검증·인쇄·상태·복구 봉투 포장, 시험 |
 | `android/0102-android-host-hooks.patch` | Android 연결: 저장 실패 시 닫힘, 비공개 복구 저장소, 최근 문서·이력, 가져온 글꼴, 오프라인 빌드(PWA 제외) |
 | `android/0103-android-composition-text-zoom.patch` | 한글 조합 오버레이 크기: 시스템 글자 크기(WebView textZoom)가 DOM 글자에만 걸려 조합 중 글자가 본문보다 크게 보이던 것을 보정 |
@@ -24,9 +24,9 @@ rHWP는 MIT 라이선스이며 빌드 결과에 `LICENSE-rhwp.txt`, `THIRD_PARTY
 
 ## 고정 값 (`config/android-studio.json`)
 
-- 본가 rHWP v0.9.1 커밋 `981ce66b4183b13c1a3b5907e04a8969c8c42034` (엔진 락 `config/android-engine.json`과 같아야 함)
+- 본가 rHWP v0.9.2 커밋 `c5208776a4d6c53eb228ad240a5253f79934eb19` (엔진 락 `config/android-engine.json`과 같아야 함)
 - `featurePatches` / `androidPatches`: 패치 파일 이름과 SHA-256 (목록과 파일이 어긋나면 빌드·게이트가 실패)
-- `sourcePaths`: 빌드에 쓰는 본가 경로(`rhwp-studio`, `rhwp-shared`, `vendor/npm/ajv`(`package.json` 의 `file:` 의존성), `src/renderer/square_gradient.sksl`, 글꼴·로고·라이선스)
+- `sourcePaths`: 빌드에 쓰는 본가 경로(`rhwp-studio`, `rhwp-shared`, `vendor/npm/ajv`(`package.json` 의 `file:` 의존성), `npm/editor`(v0.9.2부터 편집기가 가져다 쓰는 저장 계약), `src/renderer/square_gradient.sksl`, 글꼴·로고·라이선스)
 - `packageLockSha256`: `rhwp-studio/package-lock.json` 해시 (`npm ci`로만 설치)
 - `env`: `RHWP_WITHOUT_HWPCTRL=1`, `RHWP_DISABLE_EXTERNAL_WEBFONTS=1`, `RHWP_DISABLE_PWA=1`, **`RHWP_WITHOUT_AI=1`**(AI 도우미·외부 전송 없음)
 - `base`: `/studio/`, `csp`: `MainActivity`가 보내는 헤더와 같은 엄격한 정책(`unsafe-eval` 없음, `wasm-unsafe-eval`만). `tests/studio-build.test.mjs`가 둘이 같음을 검사

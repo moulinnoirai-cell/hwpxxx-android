@@ -701,18 +701,23 @@ def table_and_memo_roundtrip(h):
     s.open_doc('업무 인수인계서')
     before = inspect_file(VOLUME / 'Documents/업무 인수인계서.hwpx')
     assert 'tbl' in before['controls'], before['controls']
-    s.click_document(160)
+    s.click_document(200)  # focus the body below the table before Ctrl+Home
     s.page.keyboard.press('Control+Home')
     s.page.keyboard.type('앞글 ')
     for _ in range(2):
         s.page.keyboard.press('Shift+ArrowLeft')
-    s.page.locator('#menu-bar > .menu-item').nth(3).click()  # 입력 > 메모 삽입
-    s.page.get_by_text('메모 삽입').first.click()
-    memo = s.page.locator('textarea[placeholder^="메모 내용"]')
-    memo.wait_for(timeout=10000)
-    memo.fill('QA 메모 내용')
-    s.page.get_by_role('button', name='삽입', exact=True).click()
-    s.wait("document.body.innerText.includes('QA 메모 내용')", 10, 'memo listed in the memo panel')
+    insert_menu = s.page.locator('#menu-bar .menu-item[data-menu="insert"]')
+    insert_menu.locator('.menu-title').click()  # 입력 > 메모 넣기
+    memo_item = insert_menu.locator('.md-item[data-cmd="insert:memo-here"]')
+    assert 'disabled' not in memo_item.get_attribute('class').split(), 'Memo insertion must be enabled for the body selection'
+    memo_item.click(timeout=10000)
+    memo_text = 'QA 메모 내용'
+    memo_form = s.page.locator('.memo-margin .memo-inline-editor')
+    memo_form.get_by_role('textbox', name='메모 내용', exact=True).fill(memo_text, timeout=10000)
+    memo_form.get_by_role('button', name='반영', exact=True).click(timeout=10000)
+    memo_form.wait_for(state='detached', timeout=10000)
+    memo_card = s.page.locator('.memo-margin .memo-card')
+    memo_card.get_by_role('button', name=memo_text, exact=True).wait_for(state='visible', timeout=10000)
     box = s.page.locator('#scroll-container canvas').first.bounding_box()
     s.page.mouse.click(box['x'] + 537, box['y'] + 145)  # right-hand table cell, real mouse
     s.page.keyboard.type('셀입력')
@@ -720,8 +725,12 @@ def table_and_memo_roundtrip(h):
     s.wait_state(dirty=False)
     saved = inspect_file(VOLUME / 'Documents/업무 인수인계서.hwpx')
     assert 'tbl' in saved['controls'] and '표 셀 시험' in saved['text'], saved
-    assert '앞글' in saved['text'] and '셀입력' in saved['text'], saved['text']
-    assert len(saved['memos']) == 1 and 'QA 메모 내용' in json.dumps(saved['memos'], ensure_ascii=False), saved['memos']
+    assert '앞글 ' in saved['text'] and '셀입력' in saved['text'], saved['text']
+    assert len(saved['memos']) == 1, saved['memos']
+    memo = saved['memos'][0]
+    assert memo['text'] == memo_text, memo
+    assert (memo['place'], memo['sectionIndex'], memo['paraIndex']) == ('body', 0, 0), memo
+    assert (memo['startCharIdx'], memo['endCharIdx']) == (1, 3), memo  # '글 ' in '앞글 '
     s.screenshot('table-memo')
 
 

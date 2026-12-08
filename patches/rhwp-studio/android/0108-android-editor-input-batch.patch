@@ -1,8 +1,8 @@
 diff --git a/rhwp-studio/index.html b/rhwp-studio/index.html
-index 978e89e..16e2e6f 100644
+index a70753c..217be3b 100644
 --- a/rhwp-studio/index.html
 +++ b/rhwp-studio/index.html
-@@ -627,11 +627,15 @@
+@@ -635,11 +635,15 @@
            <div class="sb-ribbon-group sb-color-ribbon-group">
              <div class="sb-command-group sb-color-group">
                <!-- 글자색 -->
@@ -21,10 +21,18 @@ index 978e89e..16e2e6f 100644
                </span>
                <!-- 형광펜 -->
 diff --git a/rhwp-studio/src/command/commands/file.ts b/rhwp-studio/src/command/commands/file.ts
-index 3bc8eb7..0fc0ccb 100644
+index 61cfd2a..4f37200 100644
 --- a/rhwp-studio/src/command/commands/file.ts
 +++ b/rhwp-studio/src/command/commands/file.ts
-@@ -143,10 +143,25 @@ function flushDeferredPaginationBeforeExplicitOutput(
+@@ -55,6 +55,7 @@ import {
+   type PrintSurface,
+ } from '@/command/print-surface';
+ import {
++  pickSaveDocumentTarget, // [hwpxxx-android]
+   readFileFromHandle,
+   saveDocumentToFileSystem,
+   type FileSystemFileHandleLike,
+@@ -148,10 +149,25 @@ export function flushDeferredPaginationBeforeExplicitOutput(
    }
  }
  
@@ -51,23 +59,48 @@ index 3bc8eb7..0fc0ccb 100644
    const context = getHmlSaveContext(services);
    return showHmlSaveFormatDialog(
      context.metadata,
-@@ -234,6 +249,7 @@ async function tryFileSystemSave(
-   suggestedName: string,
-   forceSaveAs: boolean,
-   currentHandle: FileSystemFileHandleLike | null,
-+  convert?: { formats: SaveFormat[]; to: (format: SaveFormat) => Promise<Blob> },
- ): Promise<SaveDocumentResult | 'cancelled'> {
-   try {
-     const saved = await saveDocumentToFileSystem({
-@@ -243,6 +259,7 @@ async function tryFileSystemSave(
-       windowLike: window as FileSystemWindowLike,
-       forceSaveAs,
-       saveFormat: format,
-+      convert,
+@@ -232,6 +248,31 @@ function getHmlSaveContext(services: CommandServices) {
+   );
+ }
+ 
++// [hwpxxx-android] WebView에서는 저장 선택기를 사용할 수 있어야 한다.
++const ANDROID_SAVE_PICKER_UNAVAILABLE = '파일 저장 위치를 고를 수 없어 저장하지 못했습니다. 문서는 저장되지 않았습니다.';
++
++async function pickAndroidSaveTarget(
++  format: SaveFormat,
++  suggestedName: string,
++  formats: SaveFormat[],
++  originalHandle: FileSystemFileHandleLike | null,
++) {
++  try {
++    const picked = await pickSaveDocumentTarget({
++      windowLike: window as FileSystemWindowLike,
++      saveFormat: format,
++      suggestedName,
++      formats,
++      originalHandle,
++    });
++    if (!picked) throw new Error(ANDROID_SAVE_PICKER_UNAVAILABLE);
++    return picked;
++  } catch (error) {
++    if (isUserCancelError(error)) return null;
++    throw error;
++  }
++}
++
+ async function tryFileSystemSave(
+   services: CommandServices,
+   format: SaveFormat,
+@@ -251,7 +292,7 @@ async function tryFileSystemSave(
      });
      if (saved.method === 'fallback' && isAndroidHost()) {
        // [hwpxxx-android] 저장 선택기가 없으면 다운로드로 돌리지 않고 실패로 알린다(문서는 dirty 로 남는다).
-@@ -408,7 +425,7 @@ async function promptSaveAsOptions(
+-      throw new Error('파일 저장 위치를 고를 수 없어 저장하지 못했습니다. 문서는 저장되지 않았습니다.');
++      throw new Error(ANDROID_SAVE_PICKER_UNAVAILABLE);
+     }
+     return saved;
+   } catch (error) {
+@@ -416,7 +457,7 @@ async function promptSaveAsOptions(
    return { fileName: selection.fileName, password };
  }
  
@@ -76,39 +109,57 @@ index 3bc8eb7..0fc0ccb 100644
    let password: string | null = null;
    let recoveryCipher: RecoveryCipher | null = null;
    const generation = services.wasm.documentGeneration;
-@@ -431,6 +448,14 @@ async function saveAsFormat(services: CommandServices, format: SaveFormat): Prom
+@@ -434,8 +475,22 @@ async function saveAsFormat(services: CommandServices, format: SaveFormat): Prom
+       return;
+     }
+ 
++    let saveName = options.fileName;
++    let saveHandle = sourceFormat === 'hml' || sourceFormat === 'pdf' ? stamp.handle : null;
++    let forceSaveAs = true;
++    // [hwpxxx-android] 선택한 확장자를 확정한 뒤 해당 형식으로 한 번만 내보내고 검사한다.
++    const formats = chooseInDialog ? androidConvertibleFormats(services, format) : null;
++    if (formats) {
++      const picked = await pickAndroidSaveTarget(format, saveName, formats, saveHandle);
++      if (!picked) return;
++      assertSameDocument(services, stamp);
++      format = picked.format;
++      saveHandle = picked.handle;
++      saveName = picked.handle.name;
++      forceSaveAs = false;
++    }
++
+     flushDeferredPaginationBeforeExplicitOutput(services, 'save-as');
+-    const saveName = options.fileName;
+     services.getInputHandler()?.commitComposition();
+     // [hwpxxx] 이 내용을 만든 시점의 문서 번호 — 저장 중 새 편집이 있으면 dirty 를 유지한다.
+     assertSameDocument(services, stamp);
+@@ -443,7 +498,6 @@ async function saveAsFormat(services: CommandServices, format: SaveFormat): Prom
+     recoveryCipher = password !== null ? await RecoveryCipher.create(password) : null;
      if (services.wasm.documentGeneration !== generation) throw new Error('DOCUMENT_CHANGED_DURING_SAVE');
      const payload = await createSavePayload(services, format, password ?? undefined, 'save-as');
-     const originalHandle = sourceFormat === 'hml' || sourceFormat === 'pdf' ? stamp.handle : null;
-+    const formats = chooseInDialog ? androidConvertibleFormats(services, format) : null;
-+    const convert = formats ? {
-+      formats,
-+      to: async (other: SaveFormat) => {
-+        assertSameDocument(services, stamp);
-+        return (await createSavePayload(services, other, password ?? undefined, 'save-as')).blob;
-+      },
-+    } : undefined;
+-    const originalHandle = sourceFormat === 'hml' || sourceFormat === 'pdf' ? stamp.handle : null;
      const result = await persistWithContentLoss(
        payload.contentLoss,
        () => {
-@@ -442,6 +467,7 @@ async function saveAsFormat(services: CommandServices, format: SaveFormat): Prom
+@@ -453,8 +507,8 @@ async function saveAsFormat(services: CommandServices, format: SaveFormat): Prom
+           format,
+           payload.blob,
            saveName,
-           true,
-           originalHandle,
-+          convert,
+-          true,
+-          originalHandle,
++          forceSaveAs,
++          saveHandle,
          );
        },
        (saveResult) => saveResult !== 'cancelled' && saveResult.method !== 'fallback',
-@@ -449,7 +475,7 @@ async function saveAsFormat(services: CommandServices, format: SaveFormat): Prom
-         services,
-         stamp,
-         sourceFormat,
--        format,
-+        (saveResult as SaveDocumentResult).format ?? format,
-         saveResult as SaveDocumentResult,
-         'save-as',
-         password !== null,
-@@ -512,6 +538,11 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
+@@ -522,13 +576,17 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
+       return result === 'completed' ? 'failed' : result;
+     }
+     const stamp = documentStamp(services);
+-    flushDeferredPaginationBeforeExplicitOutput(services, 'save');
+     const sourceFormat = services.wasm.getSourceFormat();
+     let target = resolveSaveTarget(
+       sourceFormat,
        services.wasm.fileName,
        services.wasm.currentFileHandle,
      );
@@ -120,39 +171,40 @@ index 3bc8eb7..0fc0ccb 100644
      const hmlEnabled = target.format !== 'hml' || isHmlSaveEnabled(services);
      if (requiresSaveFormatChoice(target, hmlEnabled)) {
        const format = await chooseSaveAsFormat(services);
-@@ -536,6 +567,14 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
-     recoveryCipher = password !== null ? await RecoveryCipher.create(password) : null;
-     if (services.wasm.documentGeneration !== generation) throw new Error('DOCUMENT_CHANGED_DURING_SAVE');
-     const payload = await createSavePayload(services, target.format, password ?? undefined, 'save');
-+    const formats = target.forceSaveAs || !stamp.handle ? androidConvertibleFormats(services, target.format) : null;
-+    const convert = formats ? {
-+      formats,
-+      to: async (other: SaveFormat) => {
-+        assertSameDocument(services, stamp);
-+        return (await createSavePayload(services, other, password ?? undefined, 'save')).blob;
-+      },
-+    } : undefined;
-     const result = await persistWithContentLoss(
-       payload.contentLoss,
-       () => {
-@@ -548,6 +587,7 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
+@@ -541,12 +599,23 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
+         suggestedName: fileNameForFormat(services.wasm.fileName, format),
+       };
+     }
++    // [hwpxxx-android] 첫 저장에서도 실제로 선택한 확장자로만 내보낸다.
++    let saveHandle = stamp.handle;
++    const formats = target.forceSaveAs || !saveHandle ? androidConvertibleFormats(services, target.format) : null;
++    if (formats) {
++      const picked = await pickAndroidSaveTarget(target.format, target.suggestedName, formats, saveHandle);
++      if (!picked) return 'cancelled';
++      assertSameDocument(services, stamp);
++      saveHandle = picked.handle;
++      target = { format: picked.format, suggestedName: saveHandle.name, forceSaveAs: false };
++    }
+     if (services.wasm.requiresPasswordForSave) {
+       const passwordFormat = requirePasswordSaveFormat(target.format);
+       password = await showHwpSavePasswordDialog(fileNameForFormat(services.wasm.fileName, passwordFormat));
+       if (password === null) return 'cancelled';
+     }
+     assertSameDocument(services, stamp);
++    flushDeferredPaginationBeforeExplicitOutput(services, 'save'); // [hwpxxx-android] 선택 후 현재 편집분까지 반영한다.
+     services.getInputHandler()?.commitComposition();
+     // [hwpxxx] 이 내용을 만든 시점의 문서 번호 — 저장 중 새 편집이 있으면 dirty 를 유지한다.
+     const revision = services.documentState.getRevision();
+@@ -564,7 +633,7 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
+           payload.blob,
            target.suggestedName,
            target.forceSaveAs,
-           stamp.handle,
-+          convert,
+-          stamp.handle,
++          saveHandle,
          );
        },
        (saveResult) => saveResult !== 'cancelled' && saveResult.method !== 'fallback',
-@@ -555,7 +595,7 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
-         services,
-         stamp,
-         sourceFormat,
--        target.format,
-+        (saveResult as SaveDocumentResult).format ?? target.format,
-         saveResult as SaveDocumentResult,
-         'save',
-         password !== null,
-@@ -1018,7 +1058,7 @@ export const fileCommands: CommandDef[] = [
+@@ -1076,7 +1145,7 @@ export const fileCommands: CommandDef[] = [
      canExecute: (ctx) => ctx.hasDocument,
      async execute(services) {
        const format = await chooseSaveAsFormat(services);
@@ -162,7 +214,7 @@ index 3bc8eb7..0fc0ccb 100644
    },
    {
 diff --git a/rhwp-studio/src/command/commands/format.ts b/rhwp-studio/src/command/commands/format.ts
-index 99fa75d..4051e3d 100644
+index edd7bd3..7340be3 100644
 --- a/rhwp-studio/src/command/commands/format.ts
 +++ b/rhwp-studio/src/command/commands/format.ts
 @@ -256,7 +256,7 @@ export const formatCommands: CommandDef[] = [
@@ -185,34 +237,18 @@ index 99fa75d..4051e3d 100644
        dialog.onClose = () => ih.focus();
        dialog.show(charProps);
 diff --git a/rhwp-studio/src/command/commands/table.ts b/rhwp-studio/src/command/commands/table.ts
-index 6ecc48b..b2c43ab 100644
+index 7ababb3..8aa5973 100644
 --- a/rhwp-studio/src/command/commands/table.ts
 +++ b/rhwp-studio/src/command/commands/table.ts
-@@ -228,6 +228,23 @@ function restoreEditorFocus(ih: TableCellCommandContext['ih']): void {
-   textarea?.focus();
- }
- 
-+/**
-+ * [hwpxxx] 줄·칸을 넣으면 칸 번호가 다시 매겨진다. 넣기 전 칸 번호를 그대로 돌려주면 캐럿이 다른 칸(예: D 대신 C)에 서서
-+ * 이어 쓴 글이 엉뚱한 칸에 들어갔다. 원래 칸(위·왼쪽에 넣었으면 그만큼 밀린 줄·칸)을 새 번호로 찾아 돌려준다.
-+ * 중첩 표이거나 찾지 못하면 예전처럼 원래 위치를 돌려준다.
-+ */
-+function sameCellAfterInsert(wasm: CommandServices['wasm'], pos: DocumentPosition, row: number, col: number): DocumentPosition {
-+  if ((pos.cellPath?.length ?? 0) > 1 || pos.parentParaIndex === undefined || pos.controlIndex === undefined) return pos;
-+  try {
-+    const dims = wasm.getTableDimensions(pos.sectionIndex, pos.parentParaIndex, pos.controlIndex);
-+    for (let cellIdx = 0; cellIdx < dims.cellCount; cellIdx += 1) {
-+      const info = wasm.getCellInfo(pos.sectionIndex, pos.parentParaIndex, pos.controlIndex, cellIdx);
-+      if (info.row === row && info.col === col) return { ...pos, cellIndex: cellIdx, cellPath: undefined };
-+    }
-+  } catch { /* 찾지 못하면 예전처럼 */ }
-+  return pos;
-+}
-+
- function applyTableInsertRowColumn(
-   services: CommandServices,
-   mode: TableInsertRowColumnMode,
-@@ -256,7 +273,8 @@ function applyTableInsertRowColumn(
+@@ -20,6 +20,7 @@ import {
+ } from '@/ui/table-row-column-dialog';
+ import { t } from '../../i18n/index.ts';
+ import { clampedCellAfterDelete } from '@/engine/table-cell-clamp';
++import { sameCellAfterInsert } from '@/hwpxxx/table-insert-caret'; // [hwpxxx]
+ import { positionInParentCell, withCellPathTarget } from '@/engine/cell-block-format';
+ import { isSameNestedTablePath } from '@/engine/table-bbox-cache';
+ import type { WasmBridge } from '@/core/wasm-bridge';
+@@ -284,7 +285,8 @@ function applyTableInsertRowColumn(
              break;
          }
        }
@@ -222,44 +258,8 @@ index 6ecc48b..b2c43ab 100644
      },
    }), '줄/칸 추가');
    restoreEditorFocus(ih);
-@@ -498,7 +516,7 @@ export const tableCommands: CommandDef[] = [
-         operationType: 'insertTableRow',
-         operation: (wasm) => {
-           wasm.insertTableRow(pos.sectionIndex, pos.parentParaIndex!, pos.controlIndex!, cellInfo.row, false);
--          return pos;
-+          return sameCellAfterInsert(wasm, pos, cellInfo.row + 1, cellInfo.col); // [hwpxxx] 같은 칸에 캐럿을 둔다
-         },
-       }), '줄 추가');
-     },
-@@ -518,7 +536,7 @@ export const tableCommands: CommandDef[] = [
-         operationType: 'insertTableRow',
-         operation: (wasm) => {
-           wasm.insertTableRow(pos.sectionIndex, pos.parentParaIndex!, pos.controlIndex!, cellInfo.row, true);
--          return pos;
-+          return sameCellAfterInsert(wasm, pos, cellInfo.row, cellInfo.col); // [hwpxxx] 같은 칸에 캐럿을 둔다
-         },
-       }), '줄 추가');
-     },
-@@ -538,7 +556,7 @@ export const tableCommands: CommandDef[] = [
-         operationType: 'insertTableColumn',
-         operation: (wasm) => {
-           wasm.insertTableColumn(pos.sectionIndex, pos.parentParaIndex!, pos.controlIndex!, cellInfo.col, false);
--          return pos;
-+          return sameCellAfterInsert(wasm, pos, cellInfo.row, cellInfo.col + 1); // [hwpxxx] 같은 칸에 캐럿을 둔다
-         },
-       }), '칸 추가');
-     },
-@@ -558,7 +576,7 @@ export const tableCommands: CommandDef[] = [
-         operationType: 'insertTableColumn',
-         operation: (wasm) => {
-           wasm.insertTableColumn(pos.sectionIndex, pos.parentParaIndex!, pos.controlIndex!, cellInfo.col, true);
--          return pos;
-+          return sameCellAfterInsert(wasm, pos, cellInfo.row, cellInfo.col); // [hwpxxx] 같은 칸에 캐럿을 둔다
-         },
-       }), '칸 추가');
-     },
 diff --git a/rhwp-studio/src/command/file-system-access.ts b/rhwp-studio/src/command/file-system-access.ts
-index dc61da9..d836f68 100644
+index dc61da9..35c995c 100644
 --- a/rhwp-studio/src/command/file-system-access.ts
 +++ b/rhwp-studio/src/command/file-system-access.ts
 @@ -1,3 +1,4 @@
@@ -276,18 +276,7 @@ index dc61da9..d836f68 100644
    }) => Promise<FileSystemFileHandleLike>;
  }
  
-@@ -49,12 +52,19 @@ export interface SaveDocumentOptions {
-   forceSaveAs: boolean;
-   /** 저장 picker와 확장자 검증을 결정하는 단일 출력 포맷. */
-   saveFormat: SaveFormat;
-+  /**
-+   * [hwpxxx-android] 저장 창에서 고를 수 있는 다른 형식과 그 형식으로 다시 내보내는 함수. 사용자가 다른 형식(예: HWP 문서를
-+   * HWPX 로)을 고르면 그 형식으로 다시 만든 바이트를 쓴다. 없으면 예전처럼 한 형식만 받는다.
-+   */
-+  convert?: { formats: SaveFormat[]; to: (format: SaveFormat) => Promise<Blob> };
- }
- 
- export interface SaveDocumentResult {
+@@ -55,6 +58,8 @@ export interface SaveDocumentResult {
    method: 'current-handle' | 'save-picker' | 'fallback';
    handle: FileSystemFileHandleLike | null;
    fileName: string;
@@ -296,33 +285,72 @@ index dc61da9..d836f68 100644
  }
  
  export const HWP_DOCUMENT_ACCEPT: Record<string, string[]> = {
-@@ -175,21 +185,27 @@ export async function saveDocumentToFileSystem(options: SaveDocumentOptions): Pr
+@@ -153,12 +158,30 @@ export async function readFileFromHandle(handle: FileSystemFileHandleLike): Prom
+   };
+ }
+ 
++/** [hwpxxx-android] 쓰기 전에 저장 대상을 확정한다. 선택한 확장자가 내보내기 형식이다. */
++export async function pickSaveDocumentTarget(
++  options: Pick<SaveDocumentOptions, 'windowLike' | 'suggestedName' | 'saveFormat'> & {
++    originalHandle: FileSystemFileHandleLike | null;
++    formats?: SaveFormat[];
++  },
++): Promise<{ handle: FileSystemFileHandleLike; format: SaveFormat } | null> {
++  const { windowLike, suggestedName, saveFormat, formats, originalHandle } = options;
++  if (!windowLike.showSaveFilePicker) return null;
++  const handle = await windowLike.showSaveFilePicker({
++    excludeAcceptAllOption: true,
++    suggestedName,
++    types: pickerTypesForFormat(saveFormat),
++    ...(formats && formats.length > 1 ? { hwpxxxFormats: formats } : {}),
++  });
++  const picked = saveFormatForFileName(handle.name);
++  const format = picked && formats?.includes(picked) ? picked : saveFormat;
++  await assertValidSaveHandle(handle, expectedSaveExtension(format), originalHandle);
++  return { handle, format };
++}
++
+ export async function saveDocumentToFileSystem(options: SaveDocumentOptions): Promise<SaveDocumentResult> {
+   const { blob, suggestedName, currentHandle, windowLike, forceSaveAs, saveFormat } = options;
+ 
+-  // 저장 picker 형식을 출력 포맷에 맞춘다 (HML/HWP/HWPX).
+-  const pickerTypes = pickerTypesForFormat(saveFormat);
+-
+   // [Task #833] forceSaveAs 시 currentHandle 우회 → 항상 picker (다른 이름으로 저장).
+   if (currentHandle && !forceSaveAs) {
+     await assertValidSaveHandle(
+@@ -174,22 +197,20 @@ export async function saveDocumentToFileSystem(options: SaveDocumentOptions): Pr
+     };
    }
  
-   if (windowLike.showSaveFilePicker) {
-+    const convert = options.convert;
-     const handle = await windowLike.showSaveFilePicker({
-       excludeAcceptAllOption: true,
-       suggestedName,
-       types: pickerTypes,
-+      ...(convert && convert.formats.length > 1 ? { hwpxxxFormats: convert.formats } : {}),
-     });
-+    // [hwpxxx-android] 저장 창에서 다른 형식을 골랐으면 그 형식으로 다시 내보낸다.
-+    const picked = saveFormatForFileName(handle.name);
-+    const format = picked && picked !== saveFormat && convert?.formats.includes(picked) ? picked : saveFormat;
-     await assertValidSaveHandle(
-       handle,
+-  if (windowLike.showSaveFilePicker) {
+-    const handle = await windowLike.showSaveFilePicker({
+-      excludeAcceptAllOption: true,
+-      suggestedName,
+-      types: pickerTypes,
+-    });
+-    await assertValidSaveHandle(
+-      handle,
 -      expectedSaveExtension(saveFormat),
-+      expectedSaveExtension(format),
-       forceSaveAs ? currentHandle : null,
-     );
+-      forceSaveAs ? currentHandle : null,
+-    );
 -    await writeBlobToHandle(handle, blob);
-+    await writeBlobToHandle(handle, format === saveFormat ? blob : await convert!.to(format));
++  // [hwpxxx-android] 일반 저장과 형식 선택 저장이 같은 선택기와 확장자 검사를 쓴다.
++  const picked = await pickSaveDocumentTarget({
++    windowLike,
++    suggestedName,
++    saveFormat,
++    originalHandle: forceSaveAs ? currentHandle : null,
++  });
++  if (picked) {
++    await writeBlobToHandle(picked.handle, blob);
      return {
        method: 'save-picker',
-       handle,
-       fileName: handle.name,
-+      format,
+-      handle,
+-      fileName: handle.name,
++      handle: picked.handle,
++      fileName: picked.handle.name,
++      format: picked.format,
      };
    }
  
@@ -354,10 +382,10 @@ index 8e1c300..15e0407 100644
  
    return {
 diff --git a/rhwp-studio/src/engine/command.ts b/rhwp-studio/src/engine/command.ts
-index c09e1d7..71774be 100644
+index 248bd23..9d54ab6 100644
 --- a/rhwp-studio/src/engine/command.ts
 +++ b/rhwp-studio/src/engine/command.ts
-@@ -693,6 +693,8 @@ export class InsertTextCommand implements EditCommand {
+@@ -694,6 +694,8 @@ export class InsertTextCommand implements EditCommand {
    private lastMutationEffects: TextMutationEffects = NO_TEXT_MUTATION_EFFECTS;
    /** [#7489] 덮어쓴 입력 하나하나의 [넣은 글자, 덮은 글자]. 다시 실행할 때 입력 순서대로 되풀이한다. */
    private steps: [string, string][];
@@ -366,7 +394,7 @@ index c09e1d7..71774be 100644
  
    constructor(
      private position: DocumentPosition,
-@@ -707,6 +709,7 @@ export class InsertTextCommand implements EditCommand {
+@@ -708,6 +710,7 @@ export class InsertTextCommand implements EditCommand {
      private bodyLogical = false,
    ) {
      this.timestamp = timestamp ?? Date.now();
@@ -374,7 +402,7 @@ index c09e1d7..71774be 100644
      // #8001: 삽입 범위와 되돌리기 범위는 코어가 실제로 소비하는 문자열로 맞춘다.
      this.text = normalizeTextNewlines(text);
      this.steps = [[this.text, replacedText]];
-@@ -716,6 +719,12 @@ export class InsertTextCommand implements EditCommand {
+@@ -717,6 +720,12 @@ export class InsertTextCommand implements EditCommand {
      return this.charFormat;
    }
  
@@ -387,7 +415,7 @@ index c09e1d7..71774be 100644
    execute(wasm: WasmBridge): DocumentPosition {
      this.lastMutationEffects = NO_TEXT_MUTATION_EFFECTS;
      if (this.replacedText) {
-@@ -817,8 +826,17 @@ export class InsertTextCommand implements EditCommand {
+@@ -818,8 +827,17 @@ export class InsertTextCommand implements EditCommand {
      // 연속 위치 확인
      const expectedOffset = this.position.charOffset + charCount(this.text);
      if (other.position.charOffset !== expectedOffset) return null;
@@ -407,7 +435,7 @@ index c09e1d7..71774be 100644
      // 줄바꿈/탭 포함 시 병합 불가
      if (other.text.includes('\n') || other.text.includes('\t')) return null;
      // [#4162] 예약 글자 모양이 다르면 하나의 undo 단위로 묶지 않는다
-@@ -833,10 +851,15 @@ export class InsertTextCommand implements EditCommand {
+@@ -834,10 +852,15 @@ export class InsertTextCommand implements EditCommand {
        this.bodyLogical,
      );
      merged.steps = [...this.steps, ...other.steps];
@@ -423,7 +451,7 @@ index c09e1d7..71774be 100644
  // ─── 텍스트 삭제 명령 ─────────────────────────────────
  
  export class DeleteTextCommand implements EditCommand {
-@@ -1298,6 +1321,13 @@ export class ApplyCharFormatCommand implements EditCommand {
+@@ -1299,6 +1322,13 @@ export class ApplyCharFormatCommand implements EditCommand {
      private props: Partial<CharProperties>,
    ) {}
  
@@ -582,10 +610,10 @@ index 8610bc1..091f6ad 100644
      if (this.undoStack.length > 0) {
        const last = this.undoStack[this.undoStack.length - 1];
 diff --git a/rhwp-studio/src/engine/input-handler-keyboard.ts b/rhwp-studio/src/engine/input-handler-keyboard.ts
-index be4a3d2..af7546f 100755
+index 5631007..7eaef7f 100755
 --- a/rhwp-studio/src/engine/input-handler-keyboard.ts
 +++ b/rhwp-studio/src/engine/input-handler-keyboard.ts
-@@ -428,25 +428,27 @@ function positionAfterPasteResult(pos: DocumentPosition, parsed: any): DocumentP
+@@ -483,26 +483,37 @@ function positionAfterPasteResult(pos: DocumentPosition, parsed: any): DocumentP
    return newPos;
  }
  
@@ -600,8 +628,15 @@ index be4a3d2..af7546f 100755
 -    this.deleteSelection({ deferRecord: true });
 -  }
 -  if (!text) return;
--
++  if (!text && !hasSelection) return;
++  this.executeOperation({ kind: 'snapshot', operationType: 'pastePlainText', operation: (wasm: WasmBridge) => {
++    if (hasSelection) this.deleteSelection({ deferRecord: true });
++    return insertPlainText.call(this, wasm, text, !hasSelection);
++  }});
++}
+ 
 -  const lines = text.split(/\r?\n/);
+-  if (!hasSelection && lines.length > 1 && this.tryPasteBodyParagraphs(lines)) return;
 -  for (let i = 0; i < lines.length; i++) {
 -    if (lines[i]) {
 -      this.executeOperation({ kind: 'command', command: new InsertTextCommand(this.cursor.getPosition(), lines[i]) });
@@ -612,25 +647,117 @@ index be4a3d2..af7546f 100755
 -        ? new SplitParagraphInCellCommand(position)
 -        : new SplitParagraphCommand(position);
 -      this.executeOperation({ kind: 'command', command });
-+  if (!text && !hasSelection) return;
++/** [hwpxxx] 호출자의 스냅샷 안에서 평문 삽입과 문단 나누기를 처리한다. */
++function insertPlainText(this: any, wasm: WasmBridge, text: string, allowBatch: boolean): DocumentPosition {
 +  const lines = text ? text.split(/\r?\n/) : [];
-+  this.executeOperation({ kind: 'snapshot', operationType: 'pastePlainText', operation: (wasm: WasmBridge) => {
-+    if (hasSelection) this.deleteSelection({ deferRecord: true });
-+    let position: DocumentPosition = this.cursor.getPosition();
-+    const inCell = this.cursor.isInCell();
-+    for (let i = 0; i < lines.length; i++) {
-+      if (lines[i]) position = new InsertTextCommand(position, lines[i]).execute(wasm);
-+      if (i < lines.length - 1) {
++  let position: DocumentPosition = this.cursor.getPosition();
++  const inCell = this.cursor.isInCell();
++  const pasteLines = () => {
++    for (const [index, line] of lines.entries()) {
++      if (line) position = new InsertTextCommand(position, line).execute(wasm);
++      if (index < lines.length - 1) {
 +        position = (inCell ? new SplitParagraphInCellCommand(position) : new SplitParagraphCommand(position)).execute(wasm);
 +      }
      }
 -  }
-+    return position;
-+  }});
++  };
++  // [hwpxxx] 본가의 일반 본문 배치를 한 번의 undo 스냅샷 안에서 실행한다.
++  if (allowBatch && lines.length > 1 && this.canBatchBodyPaste()) wasm.runInBatch(pasteLines);
++  else pasteLines();
++  return position;
  }
  
  export function prepareRhwpInternalClipboardHtml(self: any, html: string, text = ''): string {
-@@ -837,6 +839,8 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
+@@ -698,6 +709,15 @@ function hitTestAfterPageScroll(
+   );
+ }
+ 
++/** [hwpxxx] 연속 키도 현재 모드를 바꾸기 전에 IME 조합을 확정한다. */
++function dispatchChordCommand(this: any, e: KeyboardEvent, cmdId: string | undefined): boolean {
++  if (!cmdId || !this.dispatcher) return false;
++  e.preventDefault();
++  this.finishCompositionNow?.();
++  this.dispatcher.dispatch(cmdId);
++  return true;
++}
++
+ /**
+  * 키보드 이벤트 처리 순서:
+  *
+@@ -741,39 +761,23 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
+   if (this._pendingChordK && !(e.isComposing || e.keyCode === 229)) {
+     this._pendingChordK = false;
+     const cmdId = chordMapK[chordLetter(e)];
+-    if (cmdId && this.dispatcher) {
+-      e.preventDefault();
+-      this.dispatcher.dispatch(cmdId);
+-      return;
+-    }
++    if (dispatchChordCommand.call(this, e, cmdId)) return;
+   }
+   // [hwpxxx] 조합 중에는 flag를 아래 물리 키 분기까지 유지한다.
+   if (this._pendingChordM && !(e.isComposing || e.keyCode === 229)) {
+     this._pendingChordM = false;
+     const cmdId = chordMapM[chordLetter(e)];
+-    if (cmdId && this.dispatcher) {
+-      e.preventDefault();
+-      this.dispatcher.dispatch(cmdId);
+-      return;
+-    }
++    if (dispatchChordCommand.call(this, e, cmdId)) return;
+   }
+   if (this._pendingChordV && !(e.isComposing || e.keyCode === 229)) {
+     this._pendingChordV = false;
+     const cmdId = chordMapV[chordLetter(e)];
+-    if (cmdId && this.dispatcher) {
+-      e.preventDefault();
+-      this.dispatcher.dispatch(cmdId);
+-      return;
+-    }
++    if (dispatchChordCommand.call(this, e, cmdId)) return;
+   }
+   if (this._pendingChordG && !(e.isComposing || e.keyCode === 229)) {
+     this._pendingChordG = false;
+     const cmdId = chordMapG[chordLetter(e)];
+-    if (cmdId && this.dispatcher) {
+-      e.preventDefault();
+-      this.dispatcher.dispatch(cmdId);
+-      return;
+-    }
++    if (dispatchChordCommand.call(this, e, cmdId)) return;
+   }
+ 
+   // 연결선 드로잉 모드
+@@ -861,11 +865,7 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
+       if (!this[flag]) continue;
+       this[flag] = false;
+       const cmdId = map[chordLetter(e)];
+-      if (cmdId && this.dispatcher) {
+-        e.preventDefault();
+-        this.dispatcher.dispatch(cmdId);
+-        return;
+-      }
++      if (dispatchChordCommand.call(this, e, cmdId)) return;
+     }
+     // chord 2번째 키 — _pendingChordM 활성화 시 e.code 영역 영역 chordMapM lookup
+     if (this._pendingChordM) {
+@@ -875,14 +875,7 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
+         KeyA: 'a', KeyZ: 'z', // 표 나누기/붙이기 (Ctrl+M,A / Ctrl+M,Z)
+       };
+       const key = codeToKey[e.code];
+-      if (key && this.dispatcher) {
+-        const cmdId = chordMapM[key];
+-        if (cmdId) {
+-          e.preventDefault();
+-          this.dispatcher.dispatch(cmdId);
+-          return;
+-        }
+-      }
++      if (key && dispatchChordCommand.call(this, e, chordMapM[key])) return;
+     }
+     // 조합 중에도 e.code로 판별 가능한 기본 Ctrl/Meta 단축키는 일반 경로와 같은 dispatcher로 보낸다.
+     // Ctrl+M chord는 위에서 먼저 소비하고, 매칭되지 않는 키는 기존 조합 처리로 계속 진행한다.
+@@ -890,6 +883,8 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
        const cmdId = matchShortcut(e, defaultShortcuts);
        if (cmdId) {
          e.preventDefault();
@@ -639,7 +766,7 @@ index be4a3d2..af7546f 100755
          if (cmdId === 'edit:delete' && this.cursor.isInCellSelectionMode() && e.ctrlKey && !e.metaKey) {
            if (!this.cursor.isProtectedCellSelectionMode()) {
              this.clearSelectedCellBlock();
-@@ -1314,7 +1318,8 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
+@@ -1367,7 +1362,8 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
        const dr = e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0;
        const dc = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0;
        const phase = this.cursor.getCellSelectionPhase();
@@ -649,7 +776,7 @@ index be4a3d2..af7546f 100755
          // phase 2: 범위 확장 (anchor 고정, focus만 이동)
          this.cursor.expandCellSelection(dr, dc);
        } else if (phase === 3) {
-@@ -1347,6 +1352,17 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
+@@ -1400,6 +1396,17 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
      if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt' || e.key === 'Meta') {
        return;
      }
@@ -667,7 +794,7 @@ index be4a3d2..af7546f 100755
      // 그 외 키 → 셀 선택 모드 종료 후 기존 처리로 넘김
      this.cursor.exitCellSelectionMode();
      this.cellSelectionRenderer?.clear();
-@@ -1392,6 +1408,13 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
+@@ -1445,6 +1452,13 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
    //  한컴 UX 정합 (`feedback_visual_judgment_authority`).
    if (e.key === 'Escape') {
      e.preventDefault();
@@ -681,7 +808,7 @@ index be4a3d2..af7546f 100755
      const inCell = this.cursor.isInCell();
      const inTextBox = this.cursor.isInTextBox();
      const nestingDepth = this.cursor.nestingDepth();
-@@ -1463,7 +1486,7 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
+@@ -1516,7 +1530,7 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
      case 'Enter': {
        e.preventDefault();
        if (this.isFormMode?.()) return;
@@ -690,7 +817,7 @@ index be4a3d2..af7546f 100755
        if (e.shiftKey) {
          // Shift+Enter: 강제 줄바꿈 (문단 유지, 줄만 바꿈)
          this.executeOperation({ kind: 'command', command: new InsertLineBreakCommand(this.cursor.getPosition()) });
-@@ -1502,6 +1525,16 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
+@@ -1555,6 +1569,16 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
        } else { // ArrowDown
          if (vertical) moveH = 1; else moveV = 1;
        }
@@ -707,7 +834,7 @@ index be4a3d2..af7546f 100755
        if (e.shiftKey) {
          this.cursor.setAnchor();
        } else {
-@@ -1578,6 +1611,8 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
+@@ -1632,6 +1656,8 @@ export function onKeyDown(this: any, e: KeyboardEvent): void {
          this.applyHangingIndentAtCursor();
          break;
        }
@@ -716,7 +843,7 @@ index be4a3d2..af7546f 100755
        // 탭 문자 삽입 (본문·글상자 공통)
        this.executeOperation({ kind: 'command', command: new InsertTabCommand(this.cursor.getPosition()) });
        break;
-@@ -1999,9 +2034,16 @@ export function onPaste(this: any, e: ClipboardEvent): void {
+@@ -2055,9 +2081,16 @@ export function onPaste(this: any, e: ClipboardEvent): void {
      this.wasm.clipboardHasControl?.() === true &&
      !!internalClipboardText &&
      text === internalClipboardText;
@@ -734,11 +861,67 @@ index be4a3d2..af7546f 100755
  
    // 내부 복사 marker가 있으면 내부 클립보드를 사용한다.
    // 이미지 컨트롤은 브라우저가 marker 없는 plain text만 paste 이벤트에 넘기는 경우가 있어
+@@ -2159,7 +2192,7 @@ export function onPaste(this: any, e: ClipboardEvent): void {
+     return;
+   }
+ 
+-  // 플레인 텍스트 붙여넣기 (fallback — 기존 InsertTextCommand 사용, 정밀 undo 유지)
++  // [hwpxxx] 플레인 텍스트 붙여넣기 (fallback — 붙여넣기 한 번을 한 스냅샷으로 기록)
+   pastePlainText.call(this, text, hasSelection);
+ }
+ 
+@@ -2199,20 +2232,12 @@ function pasteHwpJsonModel(wasm: WasmBridge, p: DocumentPosition, model: string)
+ 
+ /** jb: 외부 HTML 붙여넣기 본체 — 코어 정리 → pasteHtml → 실패 시 text/plain 폴백. */
+ function pasteExternalHtml(this: any, html: string, text: string, hasSelection: boolean, model: string | null): void {
+-  let richPasted = false;
+-  let selectionConsumed = false;
+   this.executeOperation({ kind: 'snapshot', operationType: 'pasteHtml', operation: (wasm: WasmBridge) => {
+-    if (hasSelection) {
+-      this.deleteSelection({ deferRecord: true });
+-      selectionConsumed = true;
+-    }
++    if (hasSelection) this.deleteSelection({ deferRecord: true });
+     const p = this.cursor.getPosition();
+     // [hwpxxx] ok:false는 같은 스냅샷 안에서 HTML을 시도할 수 있는 거절 응답이다.
+     const modelPosition = model ? pasteHwpJsonModel(wasm, p, model) : null;
+-    if (modelPosition) {
+-      richPasted = true;
+-      return modelPosition;
+-    }
++    if (modelPosition) return modelPosition;
+     const htmlForCore = sanitizeOfficeHtmlForCore(html);
+     console.debug(`[paste] HTML 붙여넣기 시작: 원본 ${html.length}자 → 정리 ${htmlForCore.length}자, img ${(htmlForCore.match(/<img\b/gi) ?? []).length}개`);
+     let result: string;
+@@ -2230,16 +2255,15 @@ function pasteExternalHtml(this: any, html: string, text: string, hasSelection:
+     }
+     const parsed = JSON.parse(result);
+     console.debug('[paste] pasteHtml 결과:', String(result).slice(0, 200));
+-    if (parsed.ok) {
+-      richPasted = true;
+-      return positionAfterPasteResult(p, parsed);
++    if (parsed.ok) return positionAfterPasteResult(p, parsed);
++    // [hwpxxx] 평문도 같은 스냅샷에서 치환한다. 붙일 내용이 없으면 선택 삭제를 복원한다.
++    if (text) {
++      console.warn('[paste] HTML 가져오기 거절(ok=false) — 텍스트로 폴백:', parsed.error ?? parsed);
++      return insertPlainText.call(this, wasm, text, !hasSelection);
+     }
+-    console.warn('[paste] HTML 가져오기 거절(ok=false) — 텍스트로 폴백:', parsed.error ?? parsed);
+-    return p;
++    if (hasSelection) throw new Error(parsed.error ?? 'HTML 붙여넣기 실패');
++    return null;
+   }});
+-  if (!richPasted && text) {
+-    pastePlainText.call(this, text, hasSelection && !selectionConsumed);
+-  }
+ }
+ 
+ /** 클립보드의 이미지 파일을 커서 위치에 삽입한다. */
 diff --git a/rhwp-studio/src/engine/input-handler-mouse.ts b/rhwp-studio/src/engine/input-handler-mouse.ts
-index e329faf..dcd3d1e 100644
+index d8f8f9b..b6c9e2e 100644
 --- a/rhwp-studio/src/engine/input-handler-mouse.ts
 +++ b/rhwp-studio/src/engine/input-handler-mouse.ts
-@@ -298,6 +298,8 @@ function promoteCellSelectionDragCandidate(this: any, e: MouseEvent): boolean {
+@@ -313,6 +313,8 @@ function promoteCellSelectionDragCandidate(this: any, e: MouseEvent): boolean {
  }
  
  export function onClick(this: any, e: MouseEvent): void {
@@ -748,19 +931,19 @@ index e329faf..dcd3d1e 100644
    if ((this.wasm?.pageCount ?? 0) <= 0) {
      return;
 diff --git a/rhwp-studio/src/engine/input-handler-text.ts b/rhwp-studio/src/engine/input-handler-text.ts
-index 910c009..0605572 100644
+index 2967e62..014608e 100644
 --- a/rhwp-studio/src/engine/input-handler-text.ts
 +++ b/rhwp-studio/src/engine/input-handler-text.ts
-@@ -2,6 +2,8 @@
- /* eslint-disable @typescript-eslint/no-explicit-any */
+@@ -3,6 +3,8 @@
  
+ import { fieldInfoAt } from './control-place';
  import { normalizeTextNewlines } from '../core/text-newlines';
 +import { recomposedPrefixLength } from '@/hwpxxx/ime-recompose';
 +import { CursorState } from './cursor';
  import {
    InsertTextCommand,
    DeleteTextCommand,
-@@ -34,6 +36,9 @@ import type { NavigationKeyInput } from './navigation-keymap';
+@@ -35,6 +37,9 @@ import type { NavigationKeyInput } from './navigation-keymap';
   * 실제보다 많이 지워 인접 문자를 잃는다 — [#2337-review] 가 undo/HF/FN 경로에 적용한
   * 계약을 IME 조합 경로에도 맞춘다. [#7489] 조합 뒤 캐럿 오프셋도 같은 scalar 단위다.
   */
@@ -770,7 +953,7 @@ index 910c009..0605572 100644
  function charCount(s: string): number {
    return [...s].length;
  }
-@@ -375,7 +380,21 @@ function clearCellBlockLetterImeFollowup(this: any): void {
+@@ -376,7 +381,21 @@ function clearCellBlockLetterImeFollowup(this: any): void {
    this.resetRawTextMutationEffects();
  }
  
@@ -792,7 +975,7 @@ index 910c009..0605572 100644
    this.compositionBodyLogical = false;
    if (this._cellBlockLetterImeGuard?.consume('compositionstart')) {
      clearCellBlockLetterImeFollowup.call(this);
-@@ -384,6 +403,8 @@ export function onCompositionStart(this: any): void {
+@@ -385,6 +404,8 @@ export function onCompositionStart(this: any): void {
  
    this.resetRawTextMutationEffects();
    this.headerFooterSelectionComposition = false;
@@ -801,7 +984,7 @@ index 910c009..0605572 100644
    // [#7489] null = 첫 조합 글자가 들어올 때 덮어쓸 글자를 정한다. 선택을 지웠으면 덮어쓰지 않는다.
    this._compositionCovered = this.cursor.hasSelection() ? '' : null;
    // 선택 영역이 있으면 삭제 후 조합 시작
-@@ -400,7 +421,7 @@ export function onCompositionStart(this: any): void {
+@@ -401,7 +422,7 @@ export function onCompositionStart(this: any): void {
        this.textarea.value = '';
        return;
      }
@@ -810,7 +993,7 @@ index 910c009..0605572 100644
    }
    let basePos = this.cursor.isInHeaderFooter()
      ? { ...this.cursor.getPosition(), charOffset: this.cursor.hfCharOffset }
-@@ -439,6 +460,12 @@ export function onCompositionStart(this: any): void {
+@@ -441,6 +462,12 @@ export function onCompositionStart(this: any): void {
  }
  
  export function onCompositionEnd(this: any): void {
@@ -823,7 +1006,7 @@ index 910c009..0605572 100644
    if (this._cellBlockLetterImeGuard?.consume('compositionend', this.textarea.value)) {
      clearCellBlockLetterImeFollowup.call(this);
      return;
-@@ -480,7 +507,9 @@ export function onCompositionEnd(this: any): void {
+@@ -484,7 +511,9 @@ export function onCompositionEnd(this: any): void {
    // 더블 자음 분리 방지: compositionEnd 시점에 조합 완료된 텍스트 기억
    // 직후 유령 input 이벤트에서 동일 텍스트가 오면 무시
    this._lastComposedText = (finalLength > 0 && this._lastCompositionText) ? this._lastCompositionText : '';
@@ -833,7 +1016,7 @@ index 910c009..0605572 100644
    // 조합 중 WASM 직접 호출로 이미 문서에 삽입된 텍스트를
    // Command로 기록하여 Undo 가능하게 한다.
    // [Task #2337] 머리말/꼬리말·각주 모드도 이제 기록한다(본문 스냅샷 undo 의 무언 파괴 차단).
-@@ -565,6 +594,11 @@ export function getTextAt(this: any, pos: DocumentPosition, count: number): stri
+@@ -569,6 +598,11 @@ export function getTextAt(this: any, pos: DocumentPosition, count: number): stri
  
  export function onInput(this: any, e?: InputEvent): void {
    if (!this.active) return;
@@ -845,7 +1028,7 @@ index 910c009..0605572 100644
  
    if (this._cellBlockLetterImeGuard?.consume('input', this.textarea.value)) {
      e?.preventDefault();
-@@ -572,6 +606,12 @@ export function onInput(this: any, e?: InputEvent): void {
+@@ -576,6 +610,12 @@ export function onInput(this: any, e?: InputEvent): void {
      return;
    }
  
@@ -858,7 +1041,7 @@ index 910c009..0605572 100644
    const text = normalizeTextNewlines(this.textarea.value);
    // const inputType = e?.inputType ?? 'unknown';
    // const inputData = e?.data ?? '';
-@@ -602,6 +642,30 @@ export function onInput(this: any, e?: InputEvent): void {
+@@ -606,6 +646,30 @@ export function onInput(this: any, e?: InputEvent): void {
        }
        this.compositionLength += charCount(this._compositionCovered);
      }
@@ -889,7 +1072,7 @@ index 910c009..0605572 100644
      // [#7489] 덮은 글자 뒤 캐럿이 누름틀 시작에 서면 그 누름틀이 활성화된다. 앵커가 누름틀 밖이면
      // replace 전마다 해제해, 지웠다 다시 넣는 조합 글자가 누름틀 안으로 끌려가지 않게 한다.
      if (this._compositionCovered && this._compositionOutsideField) this.wasm.clearActiveField();
-@@ -741,7 +805,9 @@ export function onInput(this: any, e?: InputEvent): void {
+@@ -745,7 +809,9 @@ export function onInput(this: any, e?: InputEvent): void {
  
    // 더블 자음 분리 방지: compositionEnd 직후 유령 input 이벤트 감지
    // 각주/머리말꼬리말 모드에서 조합 완료 직후 동일 텍스트가 오면 무시
@@ -900,7 +1083,7 @@ index 910c009..0605572 100644
      this._lastComposedText = '';
      this.textarea.value = '';
      return;
-@@ -807,7 +873,7 @@ export function onInput(this: any, e?: InputEvent): void {
+@@ -813,7 +879,7 @@ export function onInput(this: any, e?: InputEvent): void {
    // 선택 영역은 삽입 모드와 똑같이 입력으로 바뀌고, 뒤 글자를 더 덮어쓰지 않는다.
    const hadSelection = this.cursor.hasSelection();
    if (hadSelection) {
@@ -910,27 +1093,27 @@ index 910c009..0605572 100644
      refreshClickHereGuide = this.isClickHereGuidePosition?.(insertPos) === true;
    }
 diff --git a/rhwp-studio/src/engine/input-handler.ts b/rhwp-studio/src/engine/input-handler.ts
-index 6cb2f33..e1e8cdc 100644
+index 187cd9f..87087a5 100644
 --- a/rhwp-studio/src/engine/input-handler.ts
 +++ b/rhwp-studio/src/engine/input-handler.ts
 @@ -15,7 +15,7 @@ import { resolveGlyphStartRect, isCompositionBoxRepresentable } from './line-sta
  import { FieldMarkerRenderer } from './field-marker-renderer';
  import { SelectionRenderer } from './selection-renderer';
  import { CommandHistory } from './history';
--import { DeleteSelectionCommand, ApplyCharFormatCommand, ApplyParaFormatCommand, SnapshotCommand, SubmodeSnapshotCommand, SubmodeSelectionSnapshotCommand, SetFormValueCommand, TextMutationEffectAccumulator, IMMEDIATE_TEXT_MUTATION_EFFECTS, applyCharShapeModsToRange, cellAxisPath, cellParaIndexOf } from './command';
-+import { DeleteSelectionCommand, ApplyCharFormatCommand, ApplyParaFormatCommand, SnapshotCommand, SubmodeSnapshotCommand, SubmodeSelectionSnapshotCommand, SetFormValueCommand, TextMutationEffectAccumulator, IMMEDIATE_TEXT_MUTATION_EFFECTS, applyCharShapeModsToRange, cellAxisPath, cellParaIndexOf, cellPathForEdit } from './command';
+-import { InsertTextCommand, SplitParagraphCommand, DeleteSelectionCommand, ApplyCharFormatCommand, ApplyParaFormatCommand, SnapshotCommand, SubmodeSnapshotCommand, SubmodeSelectionSnapshotCommand, SetFormValueCommand, TextMutationEffectAccumulator, IMMEDIATE_TEXT_MUTATION_EFFECTS, applyCharShapeModsToRange, cellAxisPath, cellParaIndexOf, cellParagraphPosition, cellPathJsonForPara } from './command';
++import { DeleteSelectionCommand, ApplyCharFormatCommand, ApplyParaFormatCommand, SnapshotCommand, SubmodeSnapshotCommand, SubmodeSelectionSnapshotCommand, SetFormValueCommand, TextMutationEffectAccumulator, IMMEDIATE_TEXT_MUTATION_EFFECTS, applyCharShapeModsToRange, cellAxisPath, cellParaIndexOf, cellParagraphPosition, cellPathJsonForPara } from './command';
  import type { OperationDescriptor, ParaFormatTarget, RefreshPolicy, TextMutationEffects, EditCommand, EditContext, HeaderFooterSelectionSnapshot, FormValueTarget } from './command';
- import { selectCellIndicesInRange, paraFormatTargetsForCellBlock, withCellPathTarget } from './cell-block-format';
+ import { excludedCellKey, paraFormatTargetsForCellBlock, positionInParentCell, readTableCellInfosByPath, withCellPathTarget } from './cell-block-format';
  import type { SelectedCellBlock } from './cell-block-format';
-@@ -65,6 +65,7 @@ import { emitHeaderFooterModeChanged } from './header-footer-mode';
+@@ -66,6 +66,7 @@ import { emitHeaderFooterModeChanged } from './header-footer-mode';
  import { CellBlockLetterImeGuard } from '@/command/contextual-shortcut';
- import { DEFAULT_FORMAT_COPY_OPTIONS, type FormatCopyOptions } from '@/ui/format-copy-dialog';
- import { compositionCssFont, compositionWidthRatio, compositionOverlayTail } from '@/hwpxxx/composition-font';
-+import { installClickSelection } from '@/hwpxxx/select-by-click';
+ import { DEFAULT_FORMAT_COPY_OPTIONS, type FormatCopyOptions } from '@/ui/format-copy-dialog'; // [hwpxxx]
+ import { compositionCssFont, compositionOverlayTail, compositionWidthRatio } from '@/hwpxxx/composition-font'; // [hwpxxx]
++import { installClickSelection } from '@/hwpxxx/select-by-click'; // [hwpxxx]
  import { ImeNavigationGuard } from './ime-navigation-guard';
+ import { atOtherSelectedField, fieldInfoAt, selectedFieldAt, type F11Field } from './control-place';
  
- const SVG_NS = 'http://www.w3.org/2000/svg';
-@@ -705,6 +706,7 @@ export class InputHandler {
+@@ -697,6 +698,7 @@ export class InputHandler {
  
      container.addEventListener('mousedown', this.onClickBound);
      container.addEventListener('dblclick', this.onDblClickBound);
@@ -938,7 +1121,7 @@ index 6cb2f33..e1e8cdc 100644
      container.addEventListener('contextmenu', this.onContextMenuBound);
      container.addEventListener('mousemove', this.onMouseMoveBound);
      this.textarea.addEventListener('keydown', this.onKeyDownBound);
-@@ -2132,6 +2134,7 @@ export class InputHandler {
+@@ -2178,6 +2180,7 @@ export class InputHandler {
        // F5 블록에서 Ctrl+클릭으로 모든 셀을 제외한 경우다. 빈 블록을 일반 텍스트
        // 선택 없음으로 fallback하면 앵커 셀 하나를 바꾸므로, history도 만들지 않고 끝낸다.
        if (block.cellIndices.length === 0) return;
@@ -946,7 +1129,7 @@ index 6cb2f33..e1e8cdc 100644
        this.applyCharFormatToCellBlock(block, props);
        return;
      }
-@@ -2141,12 +2144,22 @@ export class InputHandler {
+@@ -2187,12 +2190,22 @@ export class InputHandler {
      const sel = this.getNonEmptySelection();
      if (!sel) {
        this.stagePendingCharShape(props);
@@ -969,7 +1152,7 @@ index 6cb2f33..e1e8cdc 100644
    private applyCharFormatInHeaderFooterSelection(props: Partial<CharProperties>): boolean {
      const ordered = this.getNonEmptyHeaderFooterSelection();
      if (!ordered) return false;
-@@ -2213,6 +2226,11 @@ export class InputHandler {
+@@ -2259,6 +2272,11 @@ export class InputHandler {
    getPendingCharShape(): Partial<CharProperties> | undefined {
      if (!this.pendingCharShape || !this.pendingCharShapeAnchor) return undefined;
      if (this.cursor.isInHeaderFooter() || this.cursor.isInFootnote()) return undefined;
@@ -981,7 +1164,7 @@ index 6cb2f33..e1e8cdc 100644
      if (CursorState.comparePositions(this.cursor.getPosition(), this.pendingCharShapeAnchor) !== 0) {
        this.pendingCharShape = null;
        this.pendingCharShapeAnchor = null;
-@@ -2332,7 +2350,7 @@ export class InputHandler {
+@@ -2378,7 +2396,7 @@ export class InputHandler {
      const toggleBlock = this.getSelectedCellBlock();
      const current = toggleBlock && toggleBlock.cellIndices.length > 0
        ? this.getCharPropertiesAtCellBlockAnchor(toggleBlock)
@@ -990,7 +1173,7 @@ index 6cb2f33..e1e8cdc 100644
  
      if (prop === 'emboss') {
        const newVal = !current.emboss;
-@@ -2358,7 +2376,72 @@ export class InputHandler {
+@@ -2404,7 +2422,67 @@ export class InputHandler {
        if (newVal) mods.superscript = false;
        this.applyCharFormat(mods);
      } else {
@@ -1034,19 +1217,14 @@ index 6cb2f33..e1e8cdc 100644
 +
 +  /** [hwpxxx] 같은 표 칸(같은 칸 경로) 안의 블록: 칸 문단마다 글자 모양 구간을 읽는다. 칸을 넘는 블록은 null. */
 +  private cellSelectionAllHave(prop: 'bold' | 'italic' | 'underline' | 'strikethrough', start: DocumentPosition, end: DocumentPosition): boolean | null {
-+    const pathOf = (pos: DocumentPosition, cellParaIndex: number) => {
-+      const path = cellPathForEdit(pos);
-+      path[path.length - 1].cellParaIndex = cellParaIndex;
-+      return path;
-+    };
 +    try {
-+      const a = pathOf(start, 0), b = pathOf(end, 0);
-+      if (start.parentParaIndex !== end.parentParaIndex || JSON.stringify(a) !== JSON.stringify(b)) return null;
++      if (start.parentParaIndex !== end.parentParaIndex
++        || cellPathJsonForPara(start, 0) !== cellPathJsonForPara(end, 0)) return null;
 +      // 중첩 칸의 평면 cellParaIndex 는 바깥 문단 번호다 → 안쪽 칸 문단 번호를 쓴다.
 +      const firstPara = cellParaIndexOf(start), lastPara = cellParaIndexOf(end);
 +      let checked = 0;
 +      for (let para = firstPara; para <= lastPara; para++) {
-+        const path = JSON.stringify(pathOf(start, para));
++        const path = cellPathJsonForPara(start, para);
 +        const from = para === firstPara ? start.charOffset : 0;
 +        const to = para === lastPara ? end.charOffset : this.wasm.getCellParagraphLengthByPath(start.sectionIndex, start.parentParaIndex!, path);
 +        if (to <= from) continue;
@@ -1064,7 +1242,7 @@ index 6cb2f33..e1e8cdc 100644
      }
    }
  
-@@ -2375,6 +2458,18 @@ export class InputHandler {
+@@ -2421,6 +2499,18 @@ export class InputHandler {
      return sel;
    }
  
@@ -1083,7 +1261,7 @@ index 6cb2f33..e1e8cdc 100644
    /** 커서 위치의 글자 서식을 조회한다. 선택이 있으면 선택 첫 글자, 없으면 캐럿 앞 글자 기준. */
    private getCharPropertiesAtCursor(): CharProperties {
      if (this.cursor.isInHeaderFooter()) {
-@@ -2810,7 +2905,7 @@ export class InputHandler {
+@@ -2838,7 +2928,7 @@ export class InputHandler {
    private emitCursorFormatState(): void {
      if (!this.active) return;
      try {
@@ -1092,7 +1270,7 @@ index 6cb2f33..e1e8cdc 100644
        this.eventBus.emit('cursor-format-changed', props);
      } catch {
        // 문서 없거나 위치 초과 시 무시
-@@ -3048,6 +3143,9 @@ export class InputHandler {
+@@ -3076,6 +3166,9 @@ export class InputHandler {
        // "AAAABBBBCCCC" 에서 BBBB 선택+붙여넣기 → XYZ 가 끝에 붙는다).
        // executeOperation('command') 의 moveTo·resetPreferredX 에 해당하는 최소 배선.
        const newPos = cmd.execute(this.wasm);
@@ -1102,7 +1280,7 @@ index 6cb2f33..e1e8cdc 100644
        this.cursor.moveTo(newPos);
        this.cursor.resetPreferredX();
      } else {
-@@ -3055,6 +3153,19 @@ export class InputHandler {
+@@ -3083,6 +3176,19 @@ export class InputHandler {
      }
    }
  
@@ -1122,7 +1300,59 @@ index 6cb2f33..e1e8cdc 100644
    /** Undo 처리 */
    private handleUndo(): void {
      this.withCommandErrorBoundary('undo', () => {
-@@ -3538,6 +3649,21 @@ export class InputHandler {
+@@ -3387,51 +3493,6 @@ export class InputHandler {
+     }
+   }
+ 
+-  private tryPasteBodyParagraphs(lines: readonly string[]): boolean {
+-    if (!this.canBatchBodyPaste()) return false;
+-
+-    this.withCommandErrorBoundary('pastePlainText', () => {
+-      const commands: EditCommand[] = [];
+-      let position = this.cursor.getPosition();
+-      const apply = (command: EditCommand) => {
+-        position = command.execute(this.wasm);
+-        command.consumeTextMutationEffects?.();
+-        commands.push(command);
+-      };
+-
+-      // 배치가 실패하면 문서 전체를 되돌린다. 그 전까지 history와 dirty 상태는 건드리지 않는다.
+-      const checkpoint = this.wasm.saveSnapshot();
+-      try {
+-        this.wasm.runInBatch(() => {
+-          for (const [index, line] of lines.entries()) {
+-            if (line) apply(new InsertTextCommand(position, line));
+-            if (index < lines.length - 1) apply(new SplitParagraphCommand(position));
+-          }
+-        });
+-      } catch (error) {
+-        try {
+-          this.wasm.restoreSnapshot(checkpoint);
+-          this.history.lastFailureRecovery = 'restored';
+-        } catch (rollbackError) {
+-          this.history.lastFailureRecovery = 'failed';
+-          throw new AggregateError([error, rollbackError], '평문 붙여넣기 복구 실패');
+-        }
+-        throw error;
+-      } finally {
+-        this.wasm.discardSnapshot(checkpoint);
+-      }
+-
+-      // 기존 삽입·분할의 병합 규칙과 되돌리기 순서를 그대로 사용한다.
+-      for (const command of commands) this.history.recordWithoutExecute(command, this.wasm);
+-      this.prepareTextMutationBeforeCursor(IMMEDIATE_TEXT_MUTATION_EFFECTS);
+-      this.cursor.moveTo(position);
+-      this.cursor.resetPreferredX();
+-      this.caretLayoutReveal.requestFor(commands.at(-1)!.type);
+-      this.afterEdit();
+-    });
+-    return true;
+-  }
+-
+   executeOperation(desc: OperationDescriptor): void {
+     this.withCommandErrorBoundary(desc.kind === 'snapshot' ? desc.operationType : desc.command.type, () => {
+       if (!this.isOperationAllowedInEditMode(desc)) {
+@@ -3630,6 +3691,21 @@ export class InputHandler {
      this.textarea.focus({ preventScroll: true });
    }
  
@@ -1141,10 +1371,10 @@ index 6cb2f33..e1e8cdc 100644
 +    this.textarea.focus({ preventScroll: true });
 +  }
 +
+   /** IME 조합 완료 — 조합 텍스트를 Command로 기록 */
    private onCompositionEnd(): void {
      _text.onCompositionEnd.call(this);
-   }
-@@ -5798,7 +5924,39 @@ export class InputHandler {
+@@ -5934,7 +6010,39 @@ export class InputHandler {
    performPaste(): boolean {
      if (this.editMode === 'form') return false;
      this.focusTextarea();
@@ -1185,7 +1415,7 @@ index 6cb2f33..e1e8cdc 100644
    }
  
    /** 잘라내기 (커맨드 시스템용 — 컨텍스트 메뉴/도구 상자에서 호출) */
-@@ -6189,14 +6347,14 @@ export class InputHandler {
+@@ -6348,14 +6456,14 @@ export class InputHandler {
    /** 글꼴 크기 증감 (커맨드 시스템용, delta: HWPUNIT, 1pt=100) */
    adjustFontSize(delta: number): void {
      // [#4162] 선택이 없어도(캐럿만) applyCharFormat 이 캐럿 대기 서식으로 예약한다.
@@ -1202,7 +1432,7 @@ index 6cb2f33..e1e8cdc 100644
      const currentRatio = current.ratios?.[0] ?? 100;
      const nextRatio = Math.max(50, Math.min(200, Math.round(currentRatio + delta)));
      this.applyCharFormat({ ratios: Array(7).fill(nextRatio) });
-@@ -6204,7 +6362,7 @@ export class InputHandler {
+@@ -6363,7 +6471,7 @@ export class InputHandler {
  
    /** 자간 증감 (커맨드 시스템용, delta: percent point) */
    adjustCharSpacing(delta: number): void {
@@ -1211,7 +1441,7 @@ index 6cb2f33..e1e8cdc 100644
      const currentSpacing = current.spacings?.[0] ?? 0;
      const nextSpacing = Math.max(-50, Math.min(50, Math.round(currentSpacing + delta)));
      this.applyCharFormat({ spacings: Array(7).fill(nextSpacing) });
-@@ -6245,6 +6403,14 @@ export class InputHandler {
+@@ -6404,6 +6512,14 @@ export class InputHandler {
    changeOutlineLevel(delta: number): void {
      const pos = this.cursor.getPosition();
      try {
@@ -1226,7 +1456,7 @@ index 6cb2f33..e1e8cdc 100644
        const inCell = pos.parentParaIndex !== undefined;
        const currentStyle = inCell
          ? this.wasm.getCellStyleAt(
-@@ -6275,11 +6441,11 @@ export class InputHandler {
+@@ -6434,11 +6550,11 @@ export class InputHandler {
      }
    }
  
@@ -1240,7 +1470,7 @@ index 6cb2f33..e1e8cdc 100644
          // 번호 해제
          this.applyParaFormat({ headType: 'None' } as Partial<import('@/core/types').ParaProperties>);
        } else {
-@@ -6350,7 +6516,7 @@ export class InputHandler {
+@@ -6509,7 +6625,7 @@ export class InputHandler {
  
    /** 글자 모양 대화상자용: 커서 위치의 글자 서식 조회 (커맨드 시스템용) */
    getCharProperties(): CharProperties {
@@ -1248,8 +1478,8 @@ index 6cb2f33..e1e8cdc 100644
 +    return this.getEffectiveCharPropertiesAtCursor(); // [hwpxxx] 캐럿 대기 서식도 보여 준다
    }
  
-   /** 문단 모양 대화상자용: 커서 위치의 문단 서식 조회 (커맨드 시스템용) */
-@@ -6412,10 +6578,20 @@ export class InputHandler {
+   /** 구 WASM의 원본 간격 조회는 셀 목록을 순회하므로 간격을 표시하거나 복사할 때만 요청한다. */
+@@ -6571,10 +6687,20 @@ export class InputHandler {
      end: DocumentPosition,
      props: Partial<CharProperties>,
    ): void {
@@ -1270,7 +1500,7 @@ index 6cb2f33..e1e8cdc 100644
    /** 지정된 선택 범위에 문단 서식을 적용한다 (커맨드 시스템용) */
    applyParaPropsToRange(
      start: DocumentPosition,
-@@ -6423,6 +6599,8 @@ export class InputHandler {
+@@ -6582,6 +6708,8 @@ export class InputHandler {
      props: Partial<ParaProperties>,
    ): void {
      try {
@@ -1431,31 +1661,64 @@ index 0000000..b45f6ba
 +  container.addEventListener('click', onClick);
 +  return () => container.removeEventListener('click', onClick);
 +}
+diff --git a/rhwp-studio/src/hwpxxx/table-insert-caret.ts b/rhwp-studio/src/hwpxxx/table-insert-caret.ts
+new file mode 100644
+index 0000000..347bc92
+--- /dev/null
++++ b/rhwp-studio/src/hwpxxx/table-insert-caret.ts
+@@ -0,0 +1,27 @@
++import { readTableCellInfosByPath, withCellPathTarget } from '../engine/cell-block-format.ts';
++import type { WasmBridge } from '@/core/wasm-bridge';
++import type { DocumentPosition } from '@/core/types';
++
++/**
++ * [hwpxxx] 줄·칸을 넣으면 칸 번호가 다시 매겨진다. 넣기 전 칸 번호를 그대로 돌려주면 캐럿이 다른 칸(예: D 대신 C)에 서서
++ * 이어 쓴 글이 엉뚱한 칸에 들어갔다. 원래 칸(위·왼쪽에 넣었으면 그만큼 밀린 줄·칸)을 새 번호로 찾아 돌려준다.
++ * 중첩 표라면 안쪽 칸 번호만 바꿔 바깥 경로와 문단 위치를 보존한다.
++ */
++export function sameCellAfterInsert(wasm: WasmBridge, pos: DocumentPosition, row: number, col: number): DocumentPosition {
++  if (pos.parentParaIndex === undefined || pos.controlIndex === undefined) return pos;
++  try {
++    const path = pos.cellPath;
++    if (path && path.length > 1) {
++      const cells = readTableCellInfosByPath(wasm, pos.sectionIndex, pos.parentParaIndex, path);
++      const cellIndex = cells.findIndex(info => info.row === row && info.col === col);
++      if (cellIndex === -1) return pos;
++      return { ...pos, cellPath: withCellPathTarget(path, cellIndex, path[path.length - 1].cellParaIndex) };
++    }
++    const dims = wasm.getTableDimensions(pos.sectionIndex, pos.parentParaIndex, pos.controlIndex);
++    for (let cellIdx = 0; cellIdx < dims.cellCount; cellIdx += 1) {
++      const info = wasm.getCellInfo(pos.sectionIndex, pos.parentParaIndex, pos.controlIndex, cellIdx);
++      if (info.row === row && info.col === col) return { ...pos, cellIndex: cellIdx, cellPath: undefined };
++    }
++  } catch { /* 찾지 못하면 예전처럼 */ }
++  return pos;
++}
 diff --git a/rhwp-studio/src/main.ts b/rhwp-studio/src/main.ts
-index 4893fb8..bf1fc51 100644
+index 2554226..864a69b 100644
 --- a/rhwp-studio/src/main.ts
 +++ b/rhwp-studio/src/main.ts
-@@ -36,6 +36,7 @@ import type { StudioPlugin } from '@/plugin/types';
+@@ -36,6 +36,7 @@ import { PluginHostRegistry } from '@/plugin/host';
+ import type { StudioPlugin } from '@/plugin/types';
  import { CommandDispatcher } from '@/command/dispatcher';
- import { installMemoMarks } from '@/hwpxxx/memo-marks';
  import { installDocScrollbar } from '@/hwpxxx/doc-scrollbar';
 +import { installKeepArrowsInDocument } from '@/hwpxxx/keep-arrows-in-document';
  import '@/styles/hwpxxx-scrollbar.css';
  import type { EditorContext, CommandServices, EditorEditMode } from '@/command/types';
  import { defaultShortcuts, matchShortcut } from '@/command/shortcut-map';
-@@ -791,6 +792,7 @@ async function initialize(): Promise<void> {
-       canvasView.getViewportManager(),
-     );
+@@ -807,6 +808,7 @@ async function initialize(): Promise<void> {
+       marks: [{ selector: '.hwpxxx-find-hit', className: 'find' }],
+     });
      installInputPerfProbes(inputHandler as unknown as Record<string, any>); // [hwpxxx] 입력 경로 시간 계측(숫자만, 기록·전송 없음)
 +    if (isAndroidHost()) { const editor = inputHandler; installKeepArrowsInDocument({ focus: () => editor.focus() }); } // [hwpxxx-android] 화살표는 본문 안에서만
      inputHandler.configureCommandErrors({
        isDirty: () => documentState.isDirty(),
        render: () => canvasView!.refreshDocumentAgentMutation(),
 diff --git a/rhwp-studio/src/styles/style-bar.css b/rhwp-studio/src/styles/style-bar.css
-index d12c8a0..dc2a288 100644
+index f6d44d1..db75708 100644
 --- a/rhwp-studio/src/styles/style-bar.css
 +++ b/rhwp-studio/src/styles/style-bar.css
-@@ -530,8 +530,9 @@
+@@ -559,8 +559,9 @@
    padding: 1px 2px;
  }
  
@@ -1467,7 +1730,7 @@ index d12c8a0..dc2a288 100644
    width: 14px;
    min-width: 14px;
    padding: 1px 0;
-@@ -591,6 +592,7 @@
+@@ -620,6 +621,7 @@
    box-shadow: var(--shadow-light);
  }
  #highlight-dropdown.open .sb-hl-palette { display: block; }
@@ -1537,7 +1800,7 @@ index e71e626..ff20392 100644
 +  .sym-block-list { height: 120px; }
 +}
 diff --git a/rhwp-studio/src/ui/find-dialog.ts b/rhwp-studio/src/ui/find-dialog.ts
-index 0f44f0b..fd01141 100644
+index c4959ec..71dd4da 100644
 --- a/rhwp-studio/src/ui/find-dialog.ts
 +++ b/rhwp-studio/src/ui/find-dialog.ts
 @@ -1,5 +1,5 @@
@@ -1546,24 +1809,24 @@ index 0f44f0b..fd01141 100644
 +import type { SearchResult, SearchHit, ReplaceResult, ReplaceAllResult, DocumentPosition } from '@/core/types';
  
  import { t } from '../i18n/index.ts';
- import { FindAllPanel } from '@/hwpxxx/find-all';
-@@ -197,6 +197,7 @@ export class FindDialog {
-       this.searchedQuery = null;
+ import { equationAnchorOffset, FindAllPanel } from '@/hwpxxx/find-all'; // [hwpxxx]
+@@ -204,6 +204,7 @@ export class FindDialog {
+       this.findAll?.clear(); // [hwpxxx] 입력 조건이 바뀌면 이전 결과를 지운다.
        this.clearMatchCount();
        this.statusLabel.textContent = '';
 +      this.findAll?.clear(); // [hwpxxx] 찾을 말이 바뀌면 예전 '모두 찾기' 목록은 지운다(남은 행으로 엉뚱한 글을 바꾸던 문제)
      });
      this.queryInput.addEventListener('compositionstart', () => {
        this.queryComposing = true;
-@@ -242,6 +243,7 @@ export class FindDialog {
-       this.searchedQuery = null;
+@@ -250,6 +251,7 @@ export class FindDialog {
+       this.findAll?.clear(); // [hwpxxx] 입력 조건이 바뀌면 이전 결과를 지운다.
        this.clearMatchCount();
        this.statusLabel.textContent = '';
 +      this.findAll?.clear(); // [hwpxxx] 대소문자 조건이 바뀌어도 예전 목록은 맞지 않는다
      });
      const caseLabel = document.createElement('label');
      caseLabel.htmlFor = 'find-case-sensitive';
-@@ -354,6 +356,14 @@ export class FindDialog {
+@@ -369,6 +371,14 @@ export class FindDialog {
          return;
        }
  
@@ -1578,7 +1841,7 @@ index 0f44f0b..fd01141 100644
        if (isInDialog && target instanceof HTMLButtonElement && e.key === 'Enter') {
          e.stopPropagation();
          return;
-@@ -429,7 +439,10 @@ export class FindDialog {
+@@ -444,7 +454,10 @@ export class FindDialog {
      }
  
      const hadHit = Boolean(this.currentHit?.found);
@@ -1590,7 +1853,7 @@ index 0f44f0b..fd01141 100644
        query,
        fromSec,
        fromPara,
-@@ -487,6 +500,24 @@ export class FindDialog {
+@@ -502,6 +515,24 @@ export class FindDialog {
      this.matchCountLabel.hidden = true;
    }
  
@@ -1615,10 +1878,10 @@ index 0f44f0b..fd01141 100644
    private navigateToHit(hit: SearchResult): void {
      navigateToSearchHit(this.services.getInputHandler(), hit);
    }
-@@ -499,6 +530,13 @@ export class FindDialog {
+@@ -520,6 +551,14 @@ export class FindDialog {
+       return;
+     }
  
-     const newText = this.replaceInput.value;
-     const hit = this.currentHit;
 +    // [hwpxxx] 바꾸기 직전에 그 자리 글이 지금 찾을 말(대소문자 조건 포함)과 같은지 확인한다. 찾을 말을 바꾼 뒤 예전 결과,
 +    // 다른 편집으로 밀린 위치를 그대로 바꾸면 엉뚱한 글을 고친다. 맞지 않으면 바꾸지 않고 다시 찾는다.
 +    if (!this.hitMatchesQuery(hit)) {
@@ -1626,10 +1889,11 @@ index 0f44f0b..fd01141 100644
 +      this.doSearch(true);
 +      return;
 +    }
- 
++
      // 텍스트 치환도 undo 대상 — 편집 라우터의 snapshot 명령으로 기록한다
      // (#1320 계약, pasteImage/objectProps 와 동일 패턴). services 미주입
-@@ -522,11 +560,15 @@ export class FindDialog {
+     // 환경에서만 직접 적용 fallback.
+@@ -542,11 +581,15 @@ export class FindDialog {
      };
  
      let result: ReplaceResult = { ok: false };
@@ -1646,7 +1910,7 @@ index 0f44f0b..fd01141 100644
        }});
      } else {
        result = applyReplace(this.services.wasm);
-@@ -536,10 +578,58 @@ export class FindDialog {
+@@ -556,10 +599,58 @@ export class FindDialog {
      if (result.ok) {
        // 바꾼 뒤 다음 검색
        this.currentHit = null;
@@ -1705,7 +1969,7 @@ index 0f44f0b..fd01141 100644
    private doReplaceAll(): void {
      const query = this.queryInput.value;
      if (!query) return;
-@@ -553,7 +643,10 @@ export class FindDialog {
+@@ -573,7 +664,10 @@ export class FindDialog {
      if (ih) {
        ih.executeOperation({ kind: 'snapshot', operationType: 'replaceAll', operation: (wasm) => {
          result = wasm.replaceAll(query, newText, this.caseSensitiveCheck.checked);
@@ -1717,7 +1981,7 @@ index 0f44f0b..fd01141 100644
        }});
      } else {
        result = this.services.wasm.replaceAll(
-@@ -595,3 +688,40 @@ export class FindDialog {
+@@ -615,3 +709,40 @@ export class FindDialog {
      });
    }
  }
@@ -1759,7 +2023,7 @@ index 0f44f0b..fd01141 100644
 +  return a.charOffset === b.charOffset && sameContainer(a, b);
 +}
 diff --git a/rhwp-studio/src/ui/toolbar.ts b/rhwp-studio/src/ui/toolbar.ts
-index 5ca111a..2655fe5 100644
+index 9fd961b..300c22a 100644
 --- a/rhwp-studio/src/ui/toolbar.ts
 +++ b/rhwp-studio/src/ui/toolbar.ts
 @@ -30,6 +30,8 @@ export class Toolbar {
@@ -1771,7 +2035,7 @@ index 5ca111a..2655fe5 100644
    private btnBold: HTMLButtonElement;
    private btnItalic: HTMLButtonElement;
    private btnUnderline: HTMLButtonElement;
-@@ -375,18 +377,39 @@ export class Toolbar {
+@@ -369,18 +371,39 @@ export class Toolbar {
        this.updateFontNameByLang();
      });
  
@@ -1818,7 +2082,7 @@ index 5ca111a..2655fe5 100644
  
      // 크기 증감 버튼 (char-shape-dialog.ts의 fontSize 범위 100~409600과 동일한 1~4096pt로 clamp)
      this.btnSizeUp.addEventListener('mousedown', (e) => {
-@@ -394,7 +417,7 @@ export class Toolbar {
+@@ -388,7 +411,7 @@ export class Toolbar {
        const pt = parseFloat(this.fontSize.value) || 10;
        const newPt = Math.min(4096, pt + 1);
        this.fontSize.value = String(newPt);
@@ -1827,7 +2091,7 @@ index 5ca111a..2655fe5 100644
      });
  
      this.btnSizeDown.addEventListener('mousedown', (e) => {
-@@ -402,25 +425,89 @@ export class Toolbar {
+@@ -396,25 +419,89 @@ export class Toolbar {
        const pt = parseFloat(this.fontSize.value) || 10;
        const newPt = Math.max(1, pt - 1);
        this.fontSize.value = String(newPt);
@@ -1928,7 +2192,7 @@ index 5ca111a..2655fe5 100644
    }
  
    /** 형광펜 팔레트 설정 */
-@@ -740,7 +827,9 @@ export class Toolbar {
+@@ -853,7 +940,9 @@ export class Toolbar {
      // 글자 크기 (HWPUNIT → pt, 1pt = 100 HWPUNIT)
      if (props.fontSize !== undefined) {
        const pt = props.fontSize / 100;
@@ -1939,7 +2203,7 @@ index 5ca111a..2655fe5 100644
      }
  
      // [hwpxxx] 장평·자간 — 입력 중인 칸은 덮어쓰지 않는다.
-@@ -748,10 +837,8 @@ export class Toolbar {
+@@ -861,10 +950,8 @@ export class Toolbar {
      if (this.spacingInput && document.activeElement !== this.spacingInput && props.spacings?.length) this.spacingInput.value = Math.round(props.spacings[0]) + ' %';
  
      // 글자색
@@ -1953,10 +2217,10 @@ index 5ca111a..2655fe5 100644
      // 형광펜 색상 표시
      if (props.shadeColor) {
 diff --git a/rhwp-studio/tests/cell-block-format.test.ts b/rhwp-studio/tests/cell-block-format.test.ts
-index 7662d18..18e785d 100644
+index 68f898d..01001e0 100644
 --- a/rhwp-studio/tests/cell-block-format.test.ts
 +++ b/rhwp-studio/tests/cell-block-format.test.ts
-@@ -225,7 +225,7 @@ test('[#4151] 토글 방향은 셀 블록 모드에서 블록 앵커 셀의 서
+@@ -240,7 +240,7 @@ test('[#4151] 토글 방향은 셀 블록 모드에서 블록 앵커 셀의 서
    assert.match(body, /this\.getSelectedCellBlock\(\)/,
      '토글 방향 산출에 셀 블록 분기가 없다');
    assert.match(body,
@@ -1967,14 +2231,17 @@ index 7662d18..18e785d 100644
  
 diff --git a/rhwp-studio/tests/hwpxxx-android-save-format.test.ts b/rhwp-studio/tests/hwpxxx-android-save-format.test.ts
 new file mode 100644
-index 0000000..ec5947d
+index 0000000..fb718e7
 --- /dev/null
 +++ b/rhwp-studio/tests/hwpxxx-android-save-format.test.ts
-@@ -0,0 +1,70 @@
-+// [hwpxxx-android] HWPX 저장: 저장할 파일의 확장자를 따르고, 저장 창에서 고른 형식으로 다시 내보낸다.
+@@ -0,0 +1,136 @@
++// [hwpxxx-android] HWPX 저장: 저장할 파일의 확장자를 따르고, 저장 창에서 고른 형식으로만 내보낸다.
 +import test from 'node:test';
 +import assert from 'node:assert/strict';
 +import { readFileSync } from 'node:fs';
++import { registerHooks, stripTypeScriptTypes } from 'node:module';
++import { DocumentDirtyState } from '../src/core/document-dirty-state.ts';
++import { EventBus } from '../src/core/event-bus.ts';
 +
 +import { resolveSaveTarget } from '../src/command/save-target.ts';
 +import { saveDocumentToFileSystem } from '../src/command/file-system-access.ts';
@@ -2000,46 +2267,109 @@ index 0000000..ec5947d
 +  assert.equal(resolveSaveTarget('hml', '보고서.hml', handle('보고서.hwpx')).format, 'hml');
 +});
 +
-+test('저장 창에서 다른 형식을 고르면 그 형식으로 다시 만든 바이트를 쓴다', async () => {
-+  const picked = handle('보고서.hwpx');
-+  let offered: unknown = null;
-+  const converted: string[] = [];
-+  const result = await saveDocumentToFileSystem({
-+    blob: new Blob(['HWP-BYTES']),
-+    suggestedName: '보고서.hwp',
-+    currentHandle: null,
-+    forceSaveAs: true,
-+    saveFormat: 'hwp',
-+    windowLike: { showSaveFilePicker: async (options) => { offered = options?.hwpxxxFormats; return picked; } },
-+    convert: { formats: ['hwpx', 'hwp'], to: async (format) => { converted.push(format); return new Blob([`${format.toUpperCase()}-BYTES`]); } },
++async function loadFileCommands() {
++  const src = new URL('../src/', import.meta.url);
++  // 저장 명령을 직접 실행하며 이름 모달과 WASM 모듈만 대체한다.
++  const hooks = registerHooks({
++    resolve(specifier, context, next) {
++      if (specifier === '@/ui/save-as-dialog') {
++        return { url: 'data:text/javascript,export const showSaveAs = (name, format) => ({fileName: name + "." + format, configurePassword: false})', shortCircuit: true };
++      }
++      if (specifier === '@wasm/rhwp.js') {
++        return { url: 'data:text/javascript,export default function init() {} export class HwpDocument {} export const version = () => "test";', shortCircuit: true };
++      }
++      const path = /\.[cm]?[tj]s$/.test(specifier) ? specifier : specifier + '.ts';
++      if (specifier.startsWith('@/')) return next(new URL(path.slice(2), src).href, context);
++      if (specifier.startsWith('.') && context.parentURL?.startsWith(src.href)) {
++        return next(new URL(path, context.parentURL).href, context);
++      }
++      return next(specifier, context);
++    },
++    load(url, context, next) {
++      if (!url.startsWith(src.href) || !url.endsWith('.ts')) return next(url, context);
++      const source = stripTypeScriptTypes(readFileSync(new URL(url), 'utf8'), { mode: 'transform' });
++      return { source, format: 'module', shortCircuit: true };
++    },
 +  });
-+  assert.deepEqual(offered, ['hwpx', 'hwp'], '저장 창에 고를 형식을 알린다');
-+  assert.deepEqual(converted, ['hwpx']);
-+  assert.equal(result.format, 'hwpx');
-+  assert.equal(await picked.writes[0].text(), 'HWPX-BYTES');
++  try { return await import('../src/command/commands/file.ts'); }
++  finally { hooks.deregister(); }
++}
++
++test('다른 이름으로 저장은 기본 HWP가 손실을 내도 선택한 HWPX만 내보내고 검사한다', async (t) => {
++  const { fileCommands, saveCurrentDocument } = await loadFileCommands();
++  const saveAs = fileCommands.find(command => command.id === 'file:save-as')!;
++  const calls: string[] = [];
++  const alerts: string[] = [];
++  let picked: ReturnType<typeof handle> | null = handle('선택.hwpx');
++  let suggestedName = '';
++  t.mock.method(console, 'error', () => {});
++  const globals = globalThis as Record<string, any>;
++  globals.AndroidStudioHost = {};
++  globals.alert = (message: string) => alerts.push(message);
++  globals.window = { showSaveFilePicker: async (options: any) => {
++    calls.push('picker');
++    suggestedName = options.suggestedName;
++    assert.deepEqual(options.hwpxxxFormats, ['hwpx', 'hwp']);
++    if (!picked) throw new DOMException('취소', 'AbortError');
++    return picked;
++  } };
++  t.after(() => { delete globals.AndroidStudioHost; delete globals.alert; delete globals.window; });
++
++  const eventBus = new EventBus();
++  const documentState = new DocumentDirtyState(eventBus);
++  const wasm = {
++    documentGeneration: 1, fileName: '보고서.hwp', isNewDocument: false,
++    currentFileHandle: null as ReturnType<typeof handle> | null,
++    getSourceFormat: () => 'hwp', setRecoveryCipher() {},
++    verifyAndroidSave: (_: Uint8Array, format: string) => { calls.push('verify:' + format); },
++    exportHwpWithReport: () => {
++      calls.push('export:hwp');
++      return { bytes: new Uint8Array(), contentLoss: { outputFormat: 'hwp', losses: [{ code: 'controlOmitted', path: 'section[0]' }] } };
++    },
++    exportHwpxWithReport: () => {
++      calls.push('export:hwpx');
++      return { bytes: new TextEncoder().encode('HWPX'), contentLoss: { outputFormat: 'hwpx', losses: [] } };
++    },
++  };
++  const services = { wasm, eventBus, documentState, getInputHandler: () => null, refreshDocumentStatus() {} } as never;
++  documentState.markDirty();
++  await saveAs.execute(services);
++  assert.deepEqual(calls.splice(0), ['picker', 'export:hwpx', 'verify:hwpx']);
++  assert.equal(suggestedName, '보고서.hwp');
++  assert.equal(await picked.writes[0].text(), 'HWPX');
++  assert.equal(wasm.currentFileHandle, picked);
++  assert.equal(documentState.isDirty(), false);
++
++  documentState.markDirty();
++  picked = null;
++  await saveAs.execute(services);
++  assert.deepEqual(calls.splice(0), ['picker']);
++  assert.deepEqual(alerts, []);
++  assert.equal(documentState.isDirty(), true);
++
++  picked = handle('선택.hwp');
++  await saveAs.execute(services);
++  assert.deepEqual(calls.splice(0), ['picker', 'export:hwp']);
++  assert.match(alerts.pop() ?? '', /section\[0\]/);
++  assert.equal(picked.writes.length, 0);
++  assert.equal(documentState.isDirty(), true);
++
++  wasm.isNewDocument = true;
++  wasm.currentFileHandle = null;
++  wasm.fileName = '새 문서.hwp';
++  picked = handle('새 문서.hwpx');
++  assert.equal(await saveCurrentDocument(services), 'saved');
++  assert.equal(suggestedName, '새 문서.hwpx');
++  assert.deepEqual(calls.splice(0), ['picker', 'export:hwpx', 'verify:hwpx']);
++  assert.equal(await saveCurrentDocument(services), 'saved');
++  assert.deepEqual(calls, ['export:hwpx', 'verify:hwpx']);
 +});
 +
-+test('같은 형식이면 다시 내보내지 않고, 변환을 주지 않은 저장은 예전처럼 확장자를 검사한다', async () => {
-+  const same = handle('보고서.hwp');
-+  let calls = 0;
-+  const result = await saveDocumentToFileSystem({
-+    blob: new Blob(['HWP-BYTES']), suggestedName: '보고서.hwp', currentHandle: null, forceSaveAs: true, saveFormat: 'hwp',
-+    windowLike: { showSaveFilePicker: async () => same },
-+    convert: { formats: ['hwpx', 'hwp'], to: async () => { calls++; return new Blob(['X']); } },
-+  });
-+  assert.equal(calls, 0);
-+  assert.equal(result.format, 'hwp');
++test('형식 선택을 주지 않은 저장은 확장자를 검사한다', async () => {
 +  await assert.rejects(saveDocumentToFileSystem({
 +    blob: new Blob(['HWP-BYTES']), suggestedName: '보고서.hwp', currentHandle: null, forceSaveAs: true, saveFormat: 'hwp',
 +    windowLike: { showSaveFilePicker: async () => handle('보고서.hwpx') },
 +  }), /\.hwp 확장자/);
-+});
-+
-+test('새 문서의 첫 저장은 HWPX, 일반 "다른 이름으로 저장"만 형식을 고를 수 있다', () => {
-+  const file = readFileSync(new URL('../src/command/commands/file.ts', import.meta.url), 'utf8');
-+  assert.match(file, /function androidDefaultFormat\(services: CommandServices, format: SaveFormat, hasHandle: boolean\): SaveFormat \{\n  return isAndroidHost\(\) && format === 'hwp' && services\.wasm\.isNewDocument && !hasHandle \? 'hwpx' : format;/);
-+  assert.match(file, /if \(format !== null\) await saveAsFormat\(services, format, true\);/);
-+  assert.match(file, /\(saveResult as SaveDocumentResult\)\.format \?\? target\.format/);
 +});
 diff --git a/rhwp-studio/tests/hwpxxx-block-editing.test.ts b/rhwp-studio/tests/hwpxxx-block-editing.test.ts
 new file mode 100644
@@ -2517,14 +2847,18 @@ index 0000000..bb1bc6d
 +});
 diff --git a/rhwp-studio/tests/hwpxxx-input-batch.test.ts b/rhwp-studio/tests/hwpxxx-input-batch.test.ts
 new file mode 100644
-index 0000000..2287798
+index 0000000..492b0ed
 --- /dev/null
 +++ b/rhwp-studio/tests/hwpxxx-input-batch.test.ts
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,165 @@
 +// [hwpxxx] 태블릿 입력 묶음 수정: 붙여넣기 되돌리기, 캐럿 대기 서식, 내부 복사 판단, 글자 색 분할 단추, 문자표, 화살표 초점.
 +import test from 'node:test';
 +import assert from 'node:assert/strict';
 +import { readFileSync } from 'node:fs';
++import { stripTypeScriptTypes } from 'node:module';
++import { chordMapK, chordMapM, chordMapV, chordMapG } from '../src/command/chord-map.ts';
++import { chordLetter } from '../src/command/shortcut-map.ts';
++import { sameCellAfterInsert } from '../src/hwpxxx/table-insert-caret.ts';
 +import { shouldRedirectArrow } from '../src/hwpxxx/keep-arrows-in-document.ts';
 +
 +const source = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
@@ -2593,6 +2927,67 @@ index 0000000..2287798
 +  assert.match(text, /export function onCompositionStart\(this: any\): void \{\n  this\._hwpxxxCompositionFinishedEarly = false;/);
 +});
 +
++test('Ctrl+M,N과 다른 연속 키는 조합 확정 뒤 명령을 실행한다', () => {
++  const keyboard = source('src/engine/input-handler-keyboard.ts');
++  const start = keyboard.indexOf('function dispatchChordCommand(');
++  const end = keyboard.indexOf('\n}', keyboard.indexOf('export function onKeyDown('));
++  const code = stripTypeScriptTypes(keyboard.slice(start, end + 2).replace('export function onKeyDown', 'function onKeyDown'), {
++    mode: 'transform',
++  });
++  const dependencies = {
++    chordMapK, chordMapM, chordMapV, chordMapG, chordLetter,
++    dispatchCellBlockCtrlShiftS: () => false,
++    dispatchCellBlockLetterShortcut: () => false,
++  };
++  const onKeyDown = new Function(...Object.keys(dependencies), code + '\nreturn onKeyDown;')(...Object.values(dependencies));
++  const calls: string[] = [];
++  const handler = {
++    active: true,
++    _pendingChordK: false,
++    finishCompositionNow: () => { calls.push('본문 조합 확정'); },
++    dispatcher: { dispatch: (id: string) => { calls.push(id); } },
++  };
++  const processKey = (code: string, ctrlKey = false) =>
++    ({ key: 'Process', code, ctrlKey, isComposing: true, preventDefault() {} });
++  onKeyDown.call(handler, processKey('KeyM', true));
++  assert.deepEqual(calls, []);
++  onKeyDown.call(handler, processKey('KeyN'));
++  assert.deepEqual(calls.splice(0), ['본문 조합 확정', 'insert:footnote']);
++  onKeyDown.call(handler, processKey('KeyK', true));
++  onKeyDown.call(handler, processKey('KeyH'));
++  assert.deepEqual(calls.splice(0), ['본문 조합 확정', 'insert:hyperlink']);
++  onKeyDown.call(handler, processKey('KeyM', true));
++  onKeyDown.call(handler, { ...processKey('KeyN'), isComposing: false, key: 'n' });
++  assert.deepEqual(calls, ['본문 조합 확정', 'insert:footnote']);
++});
++
++test('중첩 표 위·왼쪽에 삽입하면 안쪽의 같은 칸과 문단을 유지한다', () => {
++  const path = [
++    { controlIndex: 2, cellIndex: 4, cellParaIndex: 1 },
++    { controlIndex: 3, cellIndex: 1, cellParaIndex: 2 },
++  ];
++  const position = {
++    sectionIndex: 0, parentParaIndex: 5, paragraphIndex: 2, charOffset: 3, ...path[0], cellPath: path,
++  };
++  for (const [row, col] of [[2, 1], [1, 2]]) {
++    const wasm = {
++      getTableDimensionsByPath: (_sec: number, _ppi: number, json: string) => {
++        assert.deepEqual(JSON.parse(json), path);
++        return { cellCount: 3 };
++      },
++      getCellInfoByPath: (_sec: number, _ppi: number, json: string) => {
++        const [outer, inner] = JSON.parse(json);
++        assert.deepEqual(outer, path[0]);
++        return inner.cellIndex === 2 ? { row, col } : { row: 0, col: inner.cellIndex };
++      },
++    } as unknown as Parameters<typeof sameCellAfterInsert>[0];
++    assert.deepEqual(sameCellAfterInsert(wasm, position, row, col), {
++      ...position, cellPath: [path[0], { ...path[1], cellIndex: 2 }],
++    });
++    assert.equal(path[1].cellIndex, 1);
++  }
++});
++
 +test('서식 토글·크기 증감은 캐럿 대기 서식까지 본다(Ctrl+B 두 번 = 끄기, 크기 두 번 = +2pt), 도구 막대도 바로 보인다', () => {
 +  const code = source('src/engine/input-handler.ts');
 +  assert.match(code, /private getEffectiveCharPropertiesAtCursor\(\): CharProperties \{\n    const base = this\.getCharPropertiesAtCursor\(\);\n    if \(this\.getNonEmptySelection\(\)\) return base;/);
@@ -2620,6 +3015,78 @@ index 0000000..2287798
 +  const handler = source('src/engine/input-handler.ts');
 +  assert.match(handler, /if \(document\.execCommand\('paste'\)\) return true;[\s\S]{0,300}void this\.pasteFromClipboardApi\(\);/);
 +  assert.match(handler, /this\.textarea\.dispatchEvent\(new ClipboardEvent\('paste', \{ clipboardData: data, bubbles: true, cancelable: true \}\)\);/);
++});
+diff --git a/rhwp-studio/tests/hwpxxx-paste-fallback.test.ts b/rhwp-studio/tests/hwpxxx-paste-fallback.test.ts
+index 19badeb..d41b9a4 100644
+--- a/rhwp-studio/tests/hwpxxx-paste-fallback.test.ts
++++ b/rhwp-studio/tests/hwpxxx-paste-fallback.test.ts
+@@ -23,12 +23,25 @@ const dependencies = {
+   needsRtfImageInlining,
+   unsupportedHwpJsonControls,
+   sanitizeOfficeHtmlForCore,
++  InsertTextCommand: class {
++    private position: { charOffset: number };
++    private text: string;
++    constructor(position: { charOffset: number }, text: string) {
++      this.position = position;
++      this.text = text;
++    }
++    execute(wasm: { insertPlain: (offset: number, text: string) => void }) {
++      wasm.insertPlain(this.position.charOffset, this.text);
++      return { ...this.position, charOffset: this.position.charOffset + this.text.length };
++    }
++  },
+ };
+ const pasteSource = [
+   declaration(commands, 'export class SnapshotCommand '),
+   declaration(keyboard, 'export function onPaste('),
+   declaration(keyboard, 'export function extractHwpJsonModel('),
+-  ...['pasteHwpJsonModel', 'pasteExternalHtml', 'positionAfterPasteResult', 'isNestedCellPosition']
++  ...['pasteHwpJsonModel', 'pasteExternalHtml', 'positionAfterPasteResult', 'isNestedCellPosition',
++    'insertPlainText', 'pastePlainText']
+     .map(name => declaration(keyboard, 'function ' + name + '(')),
+ ].join('\n');
+ const { onPaste, SnapshotCommand } = new Function(
+@@ -62,6 +75,10 @@ function selectedText(options: { modelOk?: boolean; htmlOk?: boolean } = {}) {
+       assert.equal(html, '<p>서식</p>');
+       return options.htmlOk ? insert(offset, '서식') : rejected;
+     },
++    insertPlain: (offset: number, text: string) => {
++      calls.push('plain');
++      insert(offset, text);
++    },
+     saveSnapshot: () => { snapshots.set(++nextSnapshot, content); return nextSnapshot; },
+     restoreSnapshot: (id: number) => { content = snapshots.get(id)!; },
+     discardSnapshot: (id: number) => { snapshots.delete(id); },
+@@ -73,6 +90,7 @@ function selectedText(options: { modelOk?: boolean; htmlOk?: boolean } = {}) {
+       getPosition: () => position,
+       hasSelection: () => true,
+       isInHeaderFooter: () => false,
++      isInCell: () => false,
+       isInPictureObjectSelection: () => false,
+       isInTableObjectSelection: () => false,
+     },
+@@ -118,3 +136,21 @@ test('문서 모델 붙여넣기가 성공하면 HTML을 가져오지 않는다'
+   assert.deepEqual(doc.calls, ['delete', 'model']);
+   assert.equal(doc.content(), '앞모델뒤');
+ });
++
++test('HTML이 거절돼도 평문 치환을 한 번 되돌리면 원래 선택 글이 복원된다', () => {
++  const doc = selectedText();
++  doc.paste('<p>서식</p>', '평문');
++  assert.deepEqual(doc.calls, ['delete', 'html', 'plain']);
++  assert.equal(doc.content(), '앞평문뒤');
++  assert.equal(doc.history.length, 1);
++  doc.undo();
++  assert.equal(doc.content(), doc.original);
++});
++
++test('문서 모델·HTML이 모두 거절되고 평문이 없으면 선택 글을 보존한다', () => {
++  const doc = selectedText();
++  assert.throws(() => doc.paste(hwpHtml), /지원하지 않는 내용/);
++  assert.deepEqual(doc.calls, ['delete', 'model', 'html']);
++  assert.equal(doc.history.length, 0);
++  assert.equal(doc.content(), doc.original);
 +});
 diff --git a/rhwp-studio/tests/ime-shortcut-routing.test.ts b/rhwp-studio/tests/ime-shortcut-routing.test.ts
 index 209c46a..4755ec0 100644

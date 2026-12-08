@@ -106,11 +106,11 @@
     "page:section-settings"
   ],
   "memo": [
-    "insert:memo",
-    "view:memo-panel",
-    "memo:delete-context",
-    "view:memo-show",
-    "view:memo-guide"
+    "insert:comment",
+    "insert:memo-here",
+    "view:memo-list",
+    "view:memo-visibility",
+    "view:memo-guides"
   ],
   "hyperlink": [
     "insert:hyperlink",

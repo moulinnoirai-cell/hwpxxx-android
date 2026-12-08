@@ -1,13 +1,23 @@
 diff --git a/rhwp-studio/src/command/commands/file.ts b/rhwp-studio/src/command/commands/file.ts
-index 0fc0ccb..30ba0a1 100644
+index 4f37200..9a8d532 100644
 --- a/rhwp-studio/src/command/commands/file.ts
 +++ b/rhwp-studio/src/command/commands/file.ts
-@@ -799,9 +799,9 @@ async function runAndroidPrint(services: CommandServices, intent: 'print' | 'pdf
+@@ -875,17 +875,17 @@ async function runAndroidPrint(services: CommandServices, intent: 'print' | 'pdf
+   window.addEventListener('pagehide', stop, { once: true });
+   try {
+     flushDeferredPaginationBeforeExplicitOutput(services, intent === 'pdf' ? 'print-pdf' : 'print');
+-    if (wasm.pageCount === 0) return;
+-    if (statusEl) statusEl.textContent = printProgressText(intent, 0, wasm.pageCount);
++    if (!wasm.hasLoadedDocument()) return; // [hwpxxx-android] 쪽 수는 인쇄 배치에서 읽는다.
+     await waitForHostPaint();
+     const revision = services.documentState.getRevision();
+     const job = await prepareAndroidPrintJob(wasm, {
        signal: controller.signal,
        isCurrent: () => services.documentState.getRevision() === revision,
      });
 -    await androidPrintDocument(wasm.fileName, job.pageCount, async (index) => {
-+    await androidPrintDocument(wasm.fileName, job.pageCount, async (index, target) => {
++    if (statusEl) statusEl.textContent = printProgressText(intent, 0, job.pageCount);
++    await androidPrintDocument(job.fileName, job.pageCount, async (index, target) => {
        if (statusEl) statusEl.textContent = printProgressText(intent, index + 1, job.pageCount);
 -      return job.renderPage(index);
 +      return job.renderPage(index, target);
@@ -52,7 +62,7 @@ index 06ee707..a0abd0b 100644
    signal?: AbortSignal,
  ): Promise<void> {
 diff --git a/rhwp-studio/src/hwpxxx/android-print.ts b/rhwp-studio/src/hwpxxx/android-print.ts
-index 8ee91d6..9526052 100644
+index 8ee91d6..c3540a4 100644
 --- a/rhwp-studio/src/hwpxxx/android-print.ts
 +++ b/rhwp-studio/src/hwpxxx/android-print.ts
 @@ -3,18 +3,17 @@
@@ -79,18 +89,25 @@ index 8ee91d6..9526052 100644
  
  export class AndroidPrintInterrupted extends Error {
    constructor(message: string) {
-@@ -35,7 +34,7 @@ export interface AndroidPrintBridge {
+@@ -33,9 +32,12 @@ export interface AndroidPrintPageImage {
+ /** WasmBridge 의 이 모듈이 쓰는 부분만 좁힌 표면(시험에서 실제 WasmBridge 를 그대로 넣는다). */
+ export interface AndroidPrintBridge {
    readonly pageCount: number;
++  readonly fileName: string;
    readonly documentGeneration: number;
    prepareCanvasMetrics(backend: string, isCurrent?: () => boolean): Promise<boolean>;
 -  getPageInfo(pageNum: number): Pick<PageInfo, 'width' | 'height'>;
++  withPortableMetrics<T>(operation: () => T): T;
++  withPrintJobContext<T>(operation: () => T, context: { fileName: string; printedAt: Date }): T;
 +  getPageInfo(pageNum: number): Pick<PageInfo, 'width' | 'height' | 'printSize'>;
    getPageSourceImageKeys(pageNum: number): string | null;
    renderPageToCanvasFiltered(
      pageNum: number,
-@@ -63,23 +62,24 @@ export interface AndroidPrintJobOptions {
+@@ -62,24 +64,26 @@ export interface AndroidPrintJobOptions {
+ }
  
  export interface AndroidPrintJob {
++  fileName: string;
    pageCount: number;
 -  renderPage(index: number): Promise<AndroidPrintPageImage>;
 +  renderPage(index: number, target?: AndroidPrintRasterTarget): Promise<AndroidPrintPageImage>;
@@ -120,7 +137,7 @@ index 8ee91d6..9526052 100644
      MAX_LONG_EDGE_PX / Math.max(widthPx, heightPx),
      Math.sqrt(ANDROID_PRINT_MAX_PIXELS / (widthPx * heightPx)),
    );
-@@ -132,12 +132,8 @@ function isPng(bytes: Uint8Array): boolean {
+@@ -132,12 +136,8 @@ function isPng(bytes: Uint8Array): boolean {
      && bytes[4] === 13 && bytes[5] === 10 && bytes[6] === 26 && bytes[7] === 10;
  }
  
@@ -135,7 +152,7 @@ index 8ee91d6..9526052 100644
  
  /**
   * 인쇄 작업을 준비한다: 호스트 글꼴·캔버스 지표를 먼저 맞추고(`prepareCanvasMetrics('canvas2d')`),
-@@ -150,8 +146,8 @@ export async function prepareAndroidPrintJob(
+@@ -150,49 +150,54 @@ export async function prepareAndroidPrintJob(
    const generation = bridge.documentGeneration;
    const current = () => bridge.documentGeneration === generation && (options.isCurrent?.() ?? true);
    const interrupted = () => new AndroidPrintInterrupted('문서가 바뀌어 인쇄를 멈췄어요. 다시 시도해 주세요.');
@@ -146,9 +163,15 @@ index 8ee91d6..9526052 100644
      if (!current()) throw interrupted();
    };
    assertActive();
-@@ -160,17 +156,16 @@ export async function prepareAndroidPrintJob(
+   // 글꼴 FontFace·측정값 준비. 가져온 글꼴은 이 단계에서 별칭으로 올라간다. 실패한 글꼴은 화면과 같은 대체 글꼴로 그려진다.
+   await bridge.prepareCanvasMetrics('canvas2d', current);
    assertActive();
-   const pageCount = bridge.pageCount;
+-  const pageCount = bridge.pageCount;
++  const context = { fileName: bridge.fileName, printedAt: new Date() };
++  // 쪽 수, 쪽 정보와 렌더링에 같은 인쇄 배치를 적용한다. 비동기 대기 전에 화면 배치를 되돌린다.
++  const withPrintLayout = <T>(operation: () => T): T =>
++    bridge.withPrintJobContext(() => bridge.withPortableMetrics(operation), context);
++  const pageCount = withPrintLayout(() => bridge.pageCount);
    if (pageCount < 1) throw new Error('인쇄할 쪽이 없어요.');
 -  if (pageCount > ANDROID_PRINT_MAX_PAGES) {
 -    throw new Error(`PDF와 인쇄는 한 번에 ${ANDROID_PRINT_MAX_PAGES}쪽까지 지원해요. 지금 문서는 ${pageCount}쪽이에요.`);
@@ -161,21 +184,28 @@ index 8ee91d6..9526052 100644
 +  async function renderPage(index: number, target?: AndroidPrintRasterTarget): Promise<AndroidPrintPageImage> {
 +    assertActive(target?.signal);
      if (!Number.isInteger(index) || index < 0 || index >= pageCount) throw new Error('쪽 번호가 올바르지 않아요.');
-     const info = bridge.getPageInfo(index);
+-    const info = bridge.getPageInfo(index);
 -    let scale = printRasterScale(info.width, info.height);
+-    const pictures = pageHasPictures(bridge, index);
++    const { info, pictures } = withPrintLayout(() => ({
++      info: bridge.getPageInfo(index),
++      pictures: pageHasPictures(bridge, index),
++    }));
 +    const paper = info.printSize ?? info;
 +    let scale = printRasterScale(paper.width, paper.height, target);
 +    const minScale = Math.min(0.75, scale);
-     const pictures = pageHasPictures(bridge, index);
      for (;;) {
        const canvas = createCanvas();
-@@ -179,15 +174,15 @@ export async function prepareAndroidPrintJob(
+       try {
+-        renderWithoutViewAids(bridge, index, canvas, scale);
++        withPrintLayout(() => renderWithoutViewAids(bridge, index, canvas, scale));
          if (pictures) {
            // 일부 그림(SVG/WMF/EMF 등)은 엔진이 비동기로 디코드한다. 첫 렌더가 디코드를 시작하고, 잠시 뒤 다시 그리면 채워진다.
            await settle();
 -          assertActive();
+-          renderWithoutViewAids(bridge, index, canvas, scale);
 +          assertActive(target?.signal);
-           renderWithoutViewAids(bridge, index, canvas, scale);
++          withPrintLayout(() => renderWithoutViewAids(bridge, index, canvas, scale));
          }
          const png = await canvasToPng(canvas);
 -        assertActive();
@@ -189,3 +219,95 @@ index 8ee91d6..9526052 100644
        } finally {
          canvas.width = 0;
          canvas.height = 0;
+       }
+     }
+   }
+-  return { pageCount, renderPage };
++  return { fileName: context.fileName, pageCount, renderPage };
+ }
+diff --git a/rhwp-studio/tests/hwpxxx-android-host.test.ts b/rhwp-studio/tests/hwpxxx-android-host.test.ts
+index f0e5a9f..992c829 100644
+--- a/rhwp-studio/tests/hwpxxx-android-host.test.ts
++++ b/rhwp-studio/tests/hwpxxx-android-host.test.ts
+@@ -4,7 +4,8 @@ import test from 'node:test';
+ import assert from 'node:assert/strict';
+ import { readFileSync } from 'node:fs';
+ import { fileURLToPath } from 'node:url';
+-import { createAndroidHostApi, getAndroidHost, getAndroidRecoveryStore, androidRecoveryUnavailable, runAndroidSaveGuard } from '../src/hwpxxx/android-host.ts';
++import { androidPrintDocument, createAndroidHostApi, getAndroidHost, getAndroidRecoveryStore, androidRecoveryUnavailable, runAndroidSaveGuard } from '../src/hwpxxx/android-host.ts';
++import { prepareAndroidPrintJob, type AndroidPrintBridge } from '../src/hwpxxx/android-print.ts';
+ import { verifyReopenedDocument } from '../src/hwpxxx/android-save-verify.ts';
+ 
+ const g = globalThis as Record<string, unknown>;
+@@ -83,6 +84,71 @@ test('저장 검사 훅이 던지면 저장 흐름도 던진다', async () => {
+   delete g.AndroidStudioHost;
+ });
+ 
++test('인쇄 호스트는 인쇄 배치의 쪽 수로 마지막 쪽을 지연 요청한다', async () => {
++  let portable = false;
++  let activeContext: { fileName: string; printedAt: Date } | undefined;
++  const reads: number[] = [];
++  const draws: number[] = [];
++  const contexts: (typeof activeContext)[] = [];
++  const bridge: AndroidPrintBridge = {
++    fileName: '인쇄.hwp', documentGeneration: 1,
++    get pageCount() { return portable ? 3 : 2; },
++    prepareCanvasMetrics: async (backend) => { assert.equal(backend, 'canvas2d'); return true; },
++    withPortableMetrics(operation) {
++      portable = true;
++      try { return operation(); } finally { portable = false; }
++    },
++    withPrintJobContext(operation, context) {
++      activeContext = context;
++      try { return operation(); } finally { activeContext = undefined; }
++    },
++    getPageInfo(index) {
++      assert.equal(portable, true);
++      reads.push(index);
++      return { width: 600, height: 800 };
++    },
++    getPageSourceImageKeys() {
++      assert.equal(portable, true);
++      return '{"keys":["picture"]}';
++    },
++    renderPageToCanvasFiltered(index, _canvas, _scale, layer, profile) {
++      assert.equal(portable, true);
++      assert.equal(layer, 'all');
++      assert.equal(profile, 'print');
++      draws.push(index);
++      contexts.push(activeContext);
++    },
++    getShowParagraphMarks: () => false, setShowParagraphMarks() {},
++    getShowControlCodes: () => false, setShowControlCodes() {},
++    getShowTransparentBorders: () => false, setShowTransparentBorders() {},
++  };
++  const png = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10, 0);
++  g.AndroidStudioHost = { printPages: async ({ fileName, pageCount, renderPage }: any) => {
++    assert.equal(fileName, '인쇄.hwp');
++    assert.equal(pageCount, 3);
++    assert.deepEqual(reads, [], '호스트 요청 전에 쪽을 읽거나 그리지 않는다');
++    assert.deepEqual(draws, []);
++    assert.deepEqual(await renderPage(2), { width: 600, height: 800, png });
++    await renderPage(0);
++    await assert.rejects(renderPage(3), /쪽 번호/);
++  } };
++  try {
++    const job = await prepareAndroidPrintJob(bridge, {
++      createCanvas: () => ({
++        toBlob: (callback: BlobCallback) => callback(new Blob([png])),
++      }) as HTMLCanvasElement,
++      settle: async () => { assert.equal(portable, false); assert.equal(activeContext, undefined); },
++    });
++    assert.equal(bridge.pageCount, 2, '쪽 수를 읽은 뒤 화면 배치를 되돌린다');
++    await androidPrintDocument(job.fileName, job.pageCount, job.renderPage, 'print');
++    assert.deepEqual(reads, [2, 0]);
++    assert.deepEqual(draws, [2, 2, 0, 0]);
++    assert.equal(contexts[0]?.fileName, '인쇄.hwp');
++    assert.ok(contexts[0]?.printedAt instanceof Date);
++    assert.ok(contexts.every(context => context === contexts[0]));
++  } finally { delete g.AndroidStudioHost; }
++});
++
+ // ── 저장 검증(실제 코어) ───────────────────────────────────────────────────────────────
+ async function engine() {
+   const mod = await import(pkg('rhwp.js'));

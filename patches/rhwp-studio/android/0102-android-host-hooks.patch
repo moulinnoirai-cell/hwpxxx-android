@@ -1,9 +1,9 @@
 diff --git a/rhwp-studio/src/command/commands/file.ts b/rhwp-studio/src/command/commands/file.ts
-index 367e345..3bc8eb7 100644
+index 0b49f8e..61cfd2a 100644
 --- a/rhwp-studio/src/command/commands/file.ts
 +++ b/rhwp-studio/src/command/commands/file.ts
-@@ -70,6 +70,9 @@ import { addRecentDoc, clearRecentDocs, listRecentDocs, removeRecentDoc } from '
- import { openRecentEntry } from '@/recent/recent-open';
+@@ -71,6 +71,9 @@ import { openRecentEntry } from '@/recent/recent-open';
+ import { isDesktopFormat } from '@/desktop/desktop-host';
  
  import { t } from '../../i18n/index.ts';
 +import { androidExportBlob, androidPrintDocument, androidWorkspaceRouting, handleAndroidWorkspaceAction, isAndroidHost, runAndroidSaveGuard, type AndroidWorkspaceAction } from '@/hwpxxx/android-host';
@@ -12,7 +12,7 @@ index 367e345..3bc8eb7 100644
  /**
   * 파일 열기 대화상자(File System Access picker, 미지원 시 숨김 input 폴백)를 열어
   * 문서를 로드한다. `file:open` 커맨드와 "최근 문서" 메타-only 항목 재열기가 공유한다.
-@@ -86,6 +89,15 @@ async function openFileViaPicker(services: CommandServices): Promise<void> {
+@@ -91,6 +94,15 @@ async function openFileViaPicker(services: CommandServices): Promise<void> {
    });
  }
  
@@ -28,7 +28,7 @@ index 367e345..3bc8eb7 100644
  /** 최근 문서 핸들의 읽기 권한을 확인/요청한다. 최종 'granted' 여부 반환. */
  async function ensureReadPermission(handle: FileSystemFileHandleLike): Promise<boolean> {
    try {
-@@ -109,8 +121,10 @@ async function ensureReadPermission(handle: FileSystemFileHandleLike): Promise<b
+@@ -114,8 +126,10 @@ async function ensureReadPermission(handle: FileSystemFileHandleLike): Promise<b
   * 두 케이스 모두 fallback download 우회 — 사용자가 명시적으로 취소했으므로
   * 의도하지 않은 Downloads 폴더 저장 + chrome-extension viewer 자동 연결 차단. */
  function isUserCancelError(e: unknown): boolean {
@@ -40,7 +40,7 @@ index 367e345..3bc8eb7 100644
  }
  
  function saveBaseNameFor(fileName: string, format: SaveFormat): string {
-@@ -145,11 +159,12 @@ interface SavePayload {
+@@ -150,11 +164,12 @@ interface SavePayload {
    contentLoss: ContentLossReport | null;
  }
  
@@ -56,7 +56,7 @@ index 367e345..3bc8eb7 100644
    const artifact: SaveExportArtifact = password === undefined
      ? exportDocumentWithReportForFormat(services.wasm, format)
      : exportPasswordProtectedDocumentWithReportForFormat(
-@@ -157,6 +172,25 @@ function createSavePayload(
+@@ -162,6 +177,25 @@ function createSavePayload(
        requirePasswordSaveFormat(format),
        password,
      );
@@ -82,7 +82,7 @@ index 367e345..3bc8eb7 100644
    return {
      blob: new Blob([artifact.bytes as unknown as BlobPart], {
        type: SAVE_FORMAT_DETAILS[format].mimeType,
-@@ -202,7 +236,7 @@ async function tryFileSystemSave(
+@@ -207,7 +241,7 @@ async function tryFileSystemSave(
    currentHandle: FileSystemFileHandleLike | null,
  ): Promise<SaveDocumentResult | 'cancelled'> {
    try {
@@ -91,7 +91,7 @@ index 367e345..3bc8eb7 100644
        blob,
        suggestedName,
        currentHandle,
-@@ -210,13 +244,44 @@ async function tryFileSystemSave(
+@@ -215,13 +249,44 @@ async function tryFileSystemSave(
        forceSaveAs,
        saveFormat: format,
      });
@@ -136,7 +136,7 @@ index 367e345..3bc8eb7 100644
  function publishSaveProtection(services: CommandServices, protectedFile: boolean,
    cipher: RecoveryCipher | null, generation: number): void {
    if (services.wasm.documentGeneration !== generation) throw new Error('DOCUMENT_CHANGED_DURING_SAVE');
-@@ -226,14 +291,22 @@ function publishSaveProtection(services: CommandServices, protectedFile: boolean
+@@ -231,14 +296,22 @@ function publishSaveProtection(services: CommandServices, protectedFile: boolean
  
  function completeHandleSave(
    services: CommandServices,
@@ -159,12 +159,15 @@ index 367e345..3bc8eb7 100644
    publishSaveProtection(services, passwordProtected, cipher, generation);
    if (sourceFormat === 'hml') markConvertedHmlSaveHandle(result.handle);
    if (sourceFormat === 'pdf') markConvertedPdfSaveHandle(result.handle);
-@@ -246,14 +319,24 @@ function completeHandleSave(
+@@ -251,14 +324,27 @@ function completeHandleSave(
    }).catch(() => undefined);
    services.refreshDocumentStatus();
    services.wasm.requiresPasswordForSave = passwordProtected;
 -  services.documentState.markClean(reason);
-+  services.documentState.markClean(reason, revision);
++  if (!services.documentState.markClean(reason, revision) && isAndroidHost()) {
++    // [hwpxxx-android] 보호 변경으로 취소된 복구 예약을 현재 편집분에 대해 다시 건다.
++    services.eventBus.emit('android-save-edited');
++  }
  }
  
  function exportHtmlBasedFile(services: CommandServices, format: HtmlExportFormat): void {
@@ -186,7 +189,7 @@ index 367e345..3bc8eb7 100644
    } catch (error) {
      const message = error instanceof Error ? error.message : String(error);
      alert(t('command.file.exportHtmlBasedFile.message', { p1: label, p2: message }));
-@@ -261,6 +344,10 @@ function exportHtmlBasedFile(services: CommandServices, format: HtmlExportFormat
+@@ -266,6 +352,10 @@ function exportHtmlBasedFile(services: CommandServices, format: HtmlExportFormat
  }
  
  function downloadBlob(blob: Blob, fileName: string): void {
@@ -197,7 +200,7 @@ index 367e345..3bc8eb7 100644
    const url = URL.createObjectURL(blob);
    const anchor = document.createElement('a');
    anchor.href = url;
-@@ -326,36 +413,49 @@ async function saveAsFormat(services: CommandServices, format: SaveFormat): Prom
+@@ -331,9 +421,11 @@ async function saveAsFormat(services: CommandServices, format: SaveFormat): Prom
    let recoveryCipher: RecoveryCipher | null = null;
    const generation = services.wasm.documentGeneration;
    try {
@@ -207,6 +210,9 @@ index 367e345..3bc8eb7 100644
      if (options === null) return;
 +    assertSameDocument(services, stamp);
      password = options.password;
+     if (services.desktopFiles && password === null && isDesktopFormat(format)
+       && isDesktopFormat(sourceFormat) && !services.wasm.requiresPasswordForSave) {
+@@ -344,29 +436,39 @@ async function saveAsFormat(services: CommandServices, format: SaveFormat): Prom
  
      flushDeferredPaginationBeforeExplicitOutput(services, 'save-as');
      const saveName = options.fileName;
@@ -214,7 +220,6 @@ index 367e345..3bc8eb7 100644
 +    // [hwpxxx] 이 내용을 만든 시점의 문서 번호 — 저장 중 새 편집이 있으면 dirty 를 유지한다.
 +    assertSameDocument(services, stamp);
 +    const revision = services.documentState.getRevision();
-+    // [hwpxxx-android] 셸은 세션 복구 키를 쓰지 않는다(보관한 비밀번호로 복구본을 암호화).
      recoveryCipher = password !== null ? await RecoveryCipher.create(password) : null;
      if (services.wasm.documentGeneration !== generation) throw new Error('DOCUMENT_CHANGED_DURING_SAVE');
 -    const payload = createSavePayload(services, format, password ?? undefined);
@@ -259,7 +264,7 @@ index 367e345..3bc8eb7 100644
        ),
        showExportContentLoss,
      );
-@@ -379,7 +479,7 @@ async function saveAsFormat(services: CommandServices, format: SaveFormat): Prom
+@@ -390,7 +492,7 @@ async function saveAsFormat(services: CommandServices, format: SaveFormat): Prom
          }).catch(() => undefined);
          services.refreshDocumentStatus();
          services.wasm.requiresPasswordForSave = password !== null;
@@ -268,15 +273,15 @@ index 367e345..3bc8eb7 100644
        },
        showExportContentLoss,
      );
-@@ -404,6 +504,7 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
-   let recoveryCipher: RecoveryCipher | null = null;
-   const generation = services.wasm.documentGeneration;
-   try {
+@@ -419,6 +521,7 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
+       const result = await services.desktopFiles.request('save');
+       return result === 'completed' ? 'failed' : result;
+     }
 +    const stamp = documentStamp(services);
      flushDeferredPaginationBeforeExplicitOutput(services, 'save');
      const sourceFormat = services.wasm.getSourceFormat();
      let target = resolveSaveTarget(
-@@ -415,6 +516,7 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
+@@ -430,6 +533,7 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
      if (requiresSaveFormatChoice(target, hmlEnabled)) {
        const format = await chooseSaveAsFormat(services);
        if (format === null) return 'cancelled';
@@ -284,7 +289,7 @@ index 367e345..3bc8eb7 100644
        target = {
          ...target,
          format,
-@@ -427,27 +529,39 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
+@@ -442,27 +546,39 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
        password = await showHwpSavePasswordDialog(fileNameForFormat(services.wasm.fileName, passwordFormat));
        if (password === null) return 'cancelled';
      }
@@ -334,7 +339,7 @@ index 367e345..3bc8eb7 100644
        ),
        showExportContentLoss,
      );
-@@ -463,7 +577,7 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
+@@ -478,7 +594,7 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
        () => {
          publishSaveProtection(services, password !== null, recoveryCipher, generation);
          services.wasm.requiresPasswordForSave = password !== null;
@@ -343,8 +348,34 @@ index 367e345..3bc8eb7 100644
        },
        showExportContentLoss,
      );
-@@ -623,6 +737,46 @@ async function preparePrintPages(
-   return printPages;
+@@ -518,6 +634,7 @@ export async function confirmSaveBeforeReplacingDocument(
+   const ctx = services.getContext();
+   if (!ctx.hasDocument || !ctx.isDirty) return true;
+ 
++  const stamp = documentStamp(services); // [hwpxxx-android] 확인 중 문서가 교체될 수 있다.
+   const allowLocalSave = options.allowLocalSave !== false;
+   const choice = await showUnsavedChangesDialog({
+     fileName: services.wasm.fileName,
+@@ -527,13 +644,15 @@ export async function confirmSaveBeforeReplacingDocument(
+     }),
+   });
+ 
+-  if (choice === 'cancel') return false;
++  if (choice === 'cancel' || documentChangedSince(services, stamp)) return false;
+   if (choice === 'discard') return true;
+   // canSave=false면 다이얼로그가 'save'를 낼 수 없다 — 방어적으로 취소와 동일 취급.
+   if (!allowLocalSave) return false;
+ 
+   const result = await saveCurrentDocument(services);
+-  return result === 'saved';
++  // [hwpxxx-android] 저장 중 새 편집이 생겼거나 문서가 바뀌면 닫기를 중단한다.
++  return result === 'saved' && (!isAndroidHost()
++    || (!documentChangedSince(services, stamp) && !services.documentState.isDirty()));
+ }
+ 
+ function setupPrintDocument(
+@@ -673,6 +792,46 @@ async function reportPreparedPages(
+   return pages;
  }
  
 +/**
@@ -390,7 +421,7 @@ index 367e345..3bc8eb7 100644
  let printJobActive = false;
  
  function beginPrintJob(): boolean {
-@@ -636,6 +790,10 @@ function beginPrintJob(): boolean {
+@@ -686,6 +845,10 @@ function beginPrintJob(): boolean {
  
  async function runPdfPrint(services: CommandServices): Promise<void> {
    if (!beginPrintJob()) return;
@@ -401,7 +432,7 @@ index 367e345..3bc8eb7 100644
  
    const wasm = services.wasm;
    const statusEl = document.getElementById('sb-message');
-@@ -714,6 +872,10 @@ async function runPdfPrint(services: CommandServices): Promise<void> {
+@@ -765,6 +928,10 @@ async function runPdfPrint(services: CommandServices): Promise<void> {
  
  async function runPrintPreview(services: CommandServices): Promise<void> {
    if (!beginPrintJob()) return;
@@ -412,7 +443,7 @@ index 367e345..3bc8eb7 100644
  
    const wasm = services.wasm;
    const statusEl = document.getElementById('sb-message');
-@@ -775,14 +937,25 @@ export const fileCommands: CommandDef[] = [
+@@ -828,14 +995,25 @@ export const fileCommands: CommandDef[] = [
      icon: 'icon-new-doc',
      shortcutLabel: 'Alt+N',
      canExecute: () => true,
@@ -440,7 +471,7 @@ index 367e345..3bc8eb7 100644
    },
    {
      // 최근 문서 재열기 — 저장된 핸들 권한 재확인 후 라이브 파일 로드. params.id로 레코드 지정.
-@@ -792,6 +965,8 @@ export const fileCommands: CommandDef[] = [
+@@ -845,6 +1023,8 @@ export const fileCommands: CommandDef[] = [
      id: 'file:open-recent',
      label: t('command.file.openRecent.registryLabel'),
      async execute(services, params) {
@@ -449,7 +480,7 @@ index 367e345..3bc8eb7 100644
        const id = typeof params?.id === 'string' ? params.id : undefined;
        if (!id) return;
        const recents = await listRecentDocs();
-@@ -800,6 +975,8 @@ export const fileCommands: CommandDef[] = [
+@@ -853,6 +1033,8 @@ export const fileCommands: CommandDef[] = [
          showToast({ message: t('command.file.execute.message'), durationMs: 2500 });
          return;
        }
@@ -497,7 +528,7 @@ index c28ff9b..1c4fad6 100644
  
    installBeforeUnload(windowLike: Window): () => void {
 diff --git a/rhwp-studio/src/core/local-fonts.ts b/rhwp-studio/src/core/local-fonts.ts
-index f70c42e..9d31e4e 100644
+index 4d09f21..f165388 100644
 --- a/rhwp-studio/src/core/local-fonts.ts
 +++ b/rhwp-studio/src/core/local-fonts.ts
 @@ -149,6 +149,9 @@ const automaticallyCheckedProgramNames = new Set<string>();
@@ -518,7 +549,7 @@ index f70c42e..9d31e4e 100644
    cachedSnapshot = snapshot;
    cachedFontRecords = snapshotRecords(snapshot);
    cachedFontLookup = buildLocalFontLookup(cachedFontRecords);
-@@ -1048,6 +1052,51 @@ export function getLocalFonts(options: GetLocalFontsOptions = {}): string[] {
+@@ -1062,6 +1066,51 @@ export function getLocalFonts(options: GetLocalFontsOptions = {}): string[] {
    return normalizeFamilies(getLocalFontRecords(options).map(record => record.displayName));
  }
  
@@ -570,7 +601,7 @@ index f70c42e..9d31e4e 100644
  /** 캐시된 전체 로컬 글꼴 목록을 반환한다. */
  export function getDetectedLocalFonts(): string[] {
    return cachedSnapshot ? [...cachedSnapshot.families] : [];
-@@ -1286,6 +1335,7 @@ let hostLookupReferences: readonly HostFontReference[] = [];
+@@ -1300,6 +1349,7 @@ let hostLookupReferences: readonly HostFontReference[] = [];
  let hostRecords: LocalFontRecord[] = [];
  let hostLookup = emptyLocalFontLookup();
  hostFontSource.subscribe(() => {
@@ -578,7 +609,7 @@ index f70c42e..9d31e4e 100644
    hostLookupGeneration = -1;
    hostLookupReferences = [];
    hostRecords = [];
-@@ -1314,6 +1364,7 @@ function currentHostRecords(): LocalFontRecord[] {
+@@ -1328,6 +1378,7 @@ function currentHostRecords(): LocalFontRecord[] {
    // The catalog can finish loading without changing the invalidation generation.
    if (hostLookupGeneration !== hostFontSource.generation
      || references[0]?.face !== hostLookupReferences[0]?.face || references.length !== hostLookupReferences.length) {
@@ -587,10 +618,10 @@ index f70c42e..9d31e4e 100644
      hostLookupReferences = references;
      hostRecords = references.map(reference => {
 diff --git a/rhwp-studio/src/core/wasm-bridge.ts b/rhwp-studio/src/core/wasm-bridge.ts
-index 9c713c4..f5e8bc9 100644
+index 14914ae..e5646e1 100644
 --- a/rhwp-studio/src/core/wasm-bridge.ts
 +++ b/rhwp-studio/src/core/wasm-bridge.ts
-@@ -7,13 +7,13 @@ import { ordinaryTextFontFaceData, type OrdinaryTextFontSource } from './ordinar
+@@ -9,7 +9,7 @@ import { ordinaryTextFontFaceData, type OrdinaryTextFontSource } from './ordinar
  import { NativePuaFontSession, type NativePuaFontDocument } from './native-pua-font-session';
  import { CanvasFontResolutionScope } from './canvas-font-resolution-scope';
  import { MetafileFontSession, type MetafileFontDocument } from './metafile-font-session';
@@ -599,14 +630,7 @@ index 9c713c4..f5e8bc9 100644
  import { collectHostFontRequests } from './host-font-requests';
  import type { CanvasMetricDocument } from './canvas-metric-session';
  import { requireCharShapeRunsDocument, parseCharShapeRuns, validateCharShapeRuns } from './char-shape-runs';
- import type { CharShapeRun } from './types';
- import type { HyperlinkTarget, HyperlinkContext } from './hyperlink';
--import type { MemoAnchor } from './memo';
-+import { memoApiError, type MemoAnchor, type MemoEntry } from './memo';
- import * as wasmExports from '@wasm/rhwp.js';
- import { inspectFontSymbols } from './wasm-font-symbol-coverage';
- import { hasPdfImportCapability } from './pdf-import-capability';
-@@ -225,14 +225,25 @@ export interface DeferredPaginationResult {
+@@ -228,14 +228,25 @@ export interface DeferredPaginationResult {
    pageCount: number;
  }
  
@@ -634,7 +658,7 @@ index 9c713c4..f5e8bc9 100644
  );
  
  function withCanvasFontResolution<T>(session: HostCanvasFontSession | null, operation: () => T): T {
-@@ -261,6 +272,21 @@ function installCanvasFontSubstitution(): void {
+@@ -264,6 +275,21 @@ function installCanvasFontSubstitution(): void {
    canvasFontSubstitutionInstalled = true;
  }
  
@@ -656,7 +680,7 @@ index 9c713c4..f5e8bc9 100644
  import { declaredOpenTypeProgram, prepareDeclaredFontPrograms, type DocumentFontSelectionPlan } from './declared-font-environment';
  import { prepareDeclaredHostFontPrograms } from './declared-host-font-programs';
  import { documentFontPreferences, applyDocumentFontPreferences } from './document-font-preferences.ts';
-@@ -484,7 +510,7 @@ export class WasmBridge {
+@@ -488,7 +514,7 @@ export class WasmBridge {
        if (!ctx) {
          ctx = document.createElement('canvas').getContext('2d');
        }
@@ -665,7 +689,7 @@ index 9c713c4..f5e8bc9 100644
        if (resolved !== lastFont) {
          ctx!.font = resolved;
          lastFont = resolved;
-@@ -766,6 +792,47 @@ export class WasmBridge {
+@@ -773,6 +799,47 @@ export class WasmBridge {
      this.onRecoveryProtectionChanged?.();
    }
  
@@ -713,44 +737,6 @@ index 9c713c4..f5e8bc9 100644
  
    get isNewDocument(): boolean {
      return this._fileName === '새 문서.hwp';
-@@ -3918,6 +3985,37 @@ export class WasmBridge {
-     return JSON.parse(this.doc.getMemoList());
-   }
- 
-+  /** [hwpxxx] 문서의 메모 전체(본문·표 칸·글상자·꼬리 영역)와 편집 가능 여부. */
-+  getMemoList(): MemoEntry[] {
-+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
-+    return JSON.parse(this.doc.getMemoList());
-+  }
-+
-+  /** [hwpxxx] 본문 문단의 `[start, end)` 글자에 메모를 단다. 메모 번호(id)를 돌려준다. */
-+  insertMemo(section: number, para: number, start: number, end: number, author: string, text: string): number {
-+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
-+    try { return JSON.parse(this.doc.insertMemo(section, para, start, end, JSON.stringify({ author, text }))).id; }
-+    catch (error) { throw memoApiError(error); }
-+  }
-+
-+  /** [hwpxxx] 표 칸·글상자 안의 글자에 메모를 단다. */
-+  insertMemoByPath(section: number, para: number, cellPath: [number, number, number][], start: number, end: number, author: string, text: string): number {
-+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
-+    const path = cellPath.map(([controlIndex, cellIndex, cellParaIndex]) => ({ controlIndex, cellIndex, cellParaIndex }));
-+    try { return JSON.parse(this.doc.insertMemoByPath(section, para, JSON.stringify(path), start, end, JSON.stringify({ author, text }))).id; }
-+    catch (error) { throw memoApiError(error); }
-+  }
-+
-+  setMemoText(id: number, text: string): void {
-+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
-+    try { this.doc.setMemoText(id, text); } catch (error) { throw memoApiError(error); }
-+  }
-+
-+  removeMemo(id: number): void {
-+    if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
-+    try { this.doc.removeMemo(id); } catch (error) { throw memoApiError(error); }
-+  }
-+
-   insertHyperlink(target: HyperlinkTarget, start: number, end: number, uri: string): number {
-     if (!this.doc) throw new Error('문서가 로드되지 않았습니다');
-     return this.doc.insertHyperlinkEx(JSON.stringify({ target, start, end, uri }));
 diff --git a/rhwp-studio/src/history/idb-store.ts b/rhwp-studio/src/history/idb-store.ts
 index 9f2c815..2a83400 100644
 --- a/rhwp-studio/src/history/idb-store.ts
@@ -877,18 +863,10 @@ index 9f2c815..2a83400 100644
      async (db) =>
        new Promise<void>((resolve, reject) => {
 diff --git a/rhwp-studio/src/main.ts b/rhwp-studio/src/main.ts
-index 50b4215..536c58c 100644
+index b0079fb..4865fd3 100644
 --- a/rhwp-studio/src/main.ts
 +++ b/rhwp-studio/src/main.ts
-@@ -34,6 +34,7 @@ import type { ChromeVisibility } from '@/automation/types';
- import { PluginHostRegistry } from '@/plugin/host';
- import type { StudioPlugin } from '@/plugin/types';
- import { CommandDispatcher } from '@/command/dispatcher';
-+import { installMemoMarks } from '@/hwpxxx/memo-marks';
- import type { EditorContext, CommandServices, EditorEditMode } from '@/command/types';
- import { defaultShortcuts, matchShortcut } from '@/command/shortcut-map';
- import { handleDocumentSelectAllShortcut, isTextEditingTarget } from '@/command/document-shortcut-guard';
-@@ -87,7 +88,8 @@ import { userSettings } from '@/core/user-settings';
+@@ -89,7 +89,8 @@ import { userSettings } from '@/core/user-settings';
  import { AutosaveManager, type AutosaveScheduleSettings, type AutosaveStatus } from '@/recovery/autosave-manager';
  import { clearAutosaveDrafts, deleteAutosaveDraft, getAutosaveDraft, listAutosaveDrafts, type AutosaveDraft } from '@/recovery/autosave-store';
  import { recoveryFileName } from '@/recovery/recovery-format';
@@ -898,11 +876,11 @@ index 50b4215..536c58c 100644
  import { CellSelectionRenderer } from '@/engine/cell-selection-renderer';
  import { cellSelectionPhaseLabel, type CellSelectionPhase } from '@/engine/cell-selection-phase';
  import { TableObjectRenderer } from '@/engine/table-object-renderer';
-@@ -121,6 +123,15 @@ import type { EmbedRendererRuntimeRequestV1 } from '@/embed/rpc-router';
+@@ -125,6 +126,15 @@ import type { EmbedRendererRuntimeRequestV1 } from '@/embed/rpc-router';
  import { enrichFontDecisionTrace } from '@/core/font-decision-trace';
  import { DocumentAgentController } from '@/document-agent/controller';
  import { initI18n, t } from '@/i18n/index.ts';
-+import { onlyEmptyLinesegWarnings } from '@/core/lineseg-autoreflow';
++import { onlyEmptyLinesegWarnings } from '@/core/lineseg-autoreflow'; // [hwpxxx]
 +import { initCommandTooltips } from '@/ui/command-tooltip';
 +import {
 +  androidRecoveryUnavailable,
@@ -913,12 +891,21 @@ index 50b4215..536c58c 100644
 +} from '@/hwpxxx/android-host';
  import { SidePanelController, createDomSidePanelView } from '@/view/side-panel-host';
  import { navigateToSearchHit } from '@/ui/find-dialog';
+ import { DesktopHost, getDesktopTransport, isDesktopFormat, type DesktopState } from '@/desktop/desktop-host';
+@@ -133,7 +143,7 @@ import { DesktopHost, getDesktopTransport, isDesktopFormat, type DesktopState }
+ // 원문(ko)으로 물러나므로 번역이 없는 상태에서도 화면은 도입 전과 같다.
+ initI18n();
  
-@@ -141,10 +152,15 @@ Object.defineProperty(window, 'rhwpCommandErrors', { value: Object.freeze({
+-const desktopTransport = getDesktopTransport(window);
++const desktopTransport = isAndroidHost() ? undefined : getDesktopTransport(window); // [hwpxxx-android]
+ 
+ const wasm = new WasmBridge();
+ installDocumentTitle(wasm);
+@@ -148,10 +158,15 @@ Object.defineProperty(window, 'rhwpCommandErrors', { value: Object.freeze({
    getState: () => inputHandler?.getCommandErrorState() ?? null,
  }), configurable: true });
- documentState.installBeforeUnload(window);
-+installPerfProbe();
+ if (!desktopTransport) documentState.installBeforeUnload(window);
++installPerfProbe(); // [hwpxxx]
  const autosaveManager = new AutosaveManager({
 -  exportBytes: () => wasm.exportHwp(),
 -  // No plaintext persistence: protected documents need a session-only recovery key.
@@ -933,7 +920,7 @@ index 50b4215..536c58c 100644
    protectDraft: async draft => {
      if (!wasm.requiresPasswordForSave) return draft;
      const cipher = wasm.recoveryCipher;
-@@ -189,6 +205,21 @@ async function completeHostSave(fileName?: string): Promise<{ ok: true; wasDirty
+@@ -196,6 +211,21 @@ async function completeHostSave(fileName?: string): Promise<{ ok: true; wasDirty
    forms: { setActionsEnabled: setFormActionsEnabled },
    fonts: { setProvider: setHostFontProvider, getState: getHostFontState },
  };
@@ -955,15 +942,7 @@ index 50b4215..536c58c 100644
  
  // E2E 테스트용 전역 노출 (개발 모드 전용)
  if (import.meta.env.DEV) {
-@@ -316,6 +347,7 @@ const commandServices: CommandServices = {
- };
- 
- const dispatcher = new CommandDispatcher(registry, commandServices, eventBus);
-+installMemoMarks(commandServices); // [hwpxxx] 문서 화면의 메모 표시(글자 칠·오른쪽 메모 상자·안내선)
- 
- // 자동화 표면 — 외부 JavaScript 가 커맨드·메뉴를 다루는 자리. 실행은 메뉴·툴바·키보드와 같은
- // dispatcher 를 타므로 게이트가 갈리지 않는다. 메뉴 컨테이너는 이 시점에 아직 없을 수 있어
-@@ -420,6 +452,8 @@ registry.registerAll(insertCommands);
+@@ -430,6 +460,8 @@ registry.registerAll(insertCommands);
  registry.registerAll(tableCommands);
  registry.registerAll(pageCommands);
  registry.registerAll(toolCommands);
@@ -972,7 +951,7 @@ index 50b4215..536c58c 100644
  
  /**
   * embed 프로파일의 메뉴·도구막대 정리 — index.html은 그대로 두고 부트 시 런타임에
-@@ -478,6 +512,7 @@ function autosaveScheduleFromUserSettings(): AutosaveScheduleSettings {
+@@ -488,6 +520,7 @@ function autosaveScheduleFromUserSettings(): AutosaveScheduleSettings {
  }
  
  function handleAutosaveStatus(status: AutosaveStatus): void {
@@ -980,7 +959,7 @@ index 50b4215..536c58c 100644
    const message = document.getElementById('sb-message');
    if (!message) return;
    if (autosaveStatusRestoreTimer) {
-@@ -501,9 +536,11 @@ function handleAutosaveStatus(status: AutosaveStatus): void {
+@@ -511,9 +544,11 @@ function handleAutosaveStatus(status: AutosaveStatus): void {
      nextMessage = `${status.encrypted ? '암호화 복구본 자동 저장' : '복구용 자동 저장'} 완료 (${formatBytes(status.byteLength)})`;
    } else if (status.state === 'blocked') {
      // 실패가 아니라 의도된 차단이므로 구분해서 알린다 (#5992).
@@ -994,15 +973,15 @@ index 50b4215..536c58c 100644
    }
    message.textContent = nextMessage;
    if (restoreTarget !== null && restoreTarget !== nextMessage) {
-@@ -751,6 +788,7 @@ async function initialize(): Promise<void> {
-       canvasView.getVirtualScroll(),
-       canvasView.getViewportManager(),
+@@ -763,6 +798,7 @@ async function initialize(): Promise<void> {
      );
+     installMemoMarkers(container, canvasView, wasm, eventBus,
+       (memoId, compose) => dispatcher.dispatch('insert:comment', { memoId, compose }));
 +    installInputPerfProbes(inputHandler as unknown as Record<string, any>); // [hwpxxx] 입력 경로 시간 계측(숫자만, 기록·전송 없음)
      inputHandler.configureCommandErrors({
        isDirty: () => documentState.isDirty(),
        render: () => canvasView!.refreshDocumentAgentMutation(),
-@@ -948,6 +986,8 @@ async function initialize(): Promise<void> {
+@@ -960,6 +996,8 @@ async function initialize(): Promise<void> {
          },
        });
      }
@@ -1011,25 +990,33 @@ index 50b4215..536c58c 100644
  
      // E2E 테스트용 전역 노출 (개발 모드 전용)
      if (import.meta.env.DEV) {
-@@ -1563,7 +1603,17 @@ async function initializeDocument(
+@@ -1578,6 +1616,16 @@ async function initializeDocument(
        }, extensionViewerSettings);
      }
      console.log('[initDoc] 2. 폰트 로딩 완료');
-+    // [hwpxxx] 줄 정보가 없는 HWPX(다른 도구가 만든 문서)는 열면서 한 번 줄 정보를 계산한다. 편집으로 치지 않는다.
++    signal.throwIfAborted();
++    // [hwpxxx] 줄 정보가 비어 있는 HWPX만 첫 렌더 전에 보정한다. 편집 이력에는 기록하지 않는다.
 +    try {
 +      if (wasm.getSourceFormat() === 'hwpx' && onlyEmptyLinesegWarnings(wasm.getValidationWarnings())) {
 +        const reflowed = wasm.reflowLinesegs();
 +        console.log(`[hwpxxx] 줄 정보 없는 문단 ${reflowed}개 보정`);
 +      }
-+    } catch (e) {
-+      console.warn('[hwpxxx] 줄 정보 보정 실패 (치명적이지 않음):', e);
++    } catch (error) {
++      console.warn('[hwpxxx] 줄 정보 보정 실패:', error);
 +    }
      await updateLoadProgress(75, '문서 상태 적용 중...', signal, msg);
-+
      totalSections = docInfo.sectionCount ?? 1;
      sbSection().textContent = t('ui.sbSection.text', { p1: 1, p2: totalSections });
-     applySavedTextMarkSettings();
-@@ -1625,6 +1675,9 @@ async function initializeDocument(
+@@ -1630,7 +1678,7 @@ async function initializeDocument(
+     pendingInitialization = null;
+     console.log('[initDoc] 9. 완료');
+ 
+-    // #2527: 자동 보정을 하지 않으므로 로드 직후 문서는 항상 clean.
++    // #2527: 로드 직후 문서는 항상 clean. [hwpxxx] 열기 보정도 편집으로 기록하지 않는다.
+     documentState.markClean('document-initialized');
+   } catch (error) {
+     signal.throwIfAborted();
+@@ -1640,6 +1688,9 @@ async function initializeDocument(
  }
  
  async function promptLocalFontsIfNeeded(displayName: string): Promise<void> {
@@ -1039,7 +1026,7 @@ index 50b4215..536c58c 100644
    try {
      if (!getLocalFontState().loaded) await loadStoredLocalFonts();
      if (getLocalFontState().stored) return;
-@@ -2060,10 +2113,8 @@ async function restoreAutosaveDraft(draft: AutosaveDraft): Promise<void> {
+@@ -2088,10 +2139,8 @@ async function restoreAutosaveDraft(draft: AutosaveDraft): Promise<void> {
    finally { if (draft.protection) data.fill(0); }
    await deleteAutosaveDraft(draft.id);
    documentState.markDirty('autosave-recovered');
@@ -1218,7 +1205,7 @@ index d68402f..19f091a 100644
      async (db) =>
        new Promise<void>((resolve, reject) => {
 diff --git a/rhwp-studio/src/recovery/autosave-manager.ts b/rhwp-studio/src/recovery/autosave-manager.ts
-index 2385683..7474075 100644
+index 2385683..b434394 100644
 --- a/rhwp-studio/src/recovery/autosave-manager.ts
 +++ b/rhwp-studio/src/recovery/autosave-manager.ts
 @@ -1,4 +1,5 @@
@@ -1244,7 +1231,14 @@ index 2385683..7474075 100644
    private readonly now: () => number;
    private readonly idFactory: () => string;
    private readonly store: AutosaveStoreLike;
-@@ -86,6 +90,7 @@ export class AutosaveManager {
+@@ -80,12 +84,14 @@ export class AutosaveManager {
+   private pendingReason: string | null = null;
+   /** discard 세대 — 진행 중이던 saveDraft가 discard 이후 완료되며 draft를 부활시키는 경합 감지용 */
+   private discardGeneration = 0;
++  private discardInProgress: Promise<void> | null = null; // [hwpxxx-android]
+   private scheduleSettings: AutosaveScheduleSettings;
+ 
+   constructor(options: AutosaveManagerOptions) {
      this.exportBytes = options.exportBytes;
      this.protectDraft = options.protectDraft;
      this.isRecoveryBlocked = options.isRecoveryBlocked ?? (() => false);
@@ -1252,7 +1246,27 @@ index 2385683..7474075 100644
      this.scheduleSettings = normalizeSchedule({
        recoveryEnabled: true,
        recoveryIntervalMs: options.minSaveIntervalMs ?? DEFAULT_RECOVERY_INTERVAL_MS,
-@@ -133,6 +138,9 @@ export class AutosaveManager {
+@@ -119,10 +125,19 @@ export class AutosaveManager {
+       this.schedule(reasonText(reason, 'document-changed'));
+     });
+ 
++    // [hwpxxx-android] 비밀번호 저장 중 새 편집이 있으면 기존 키의 복구본이 지워진 뒤 다시 예약한다.
++    const offSaveEdited = eventBus.on('android-save-edited', () => {
++      const generation = this.discardGeneration;
++      void Promise.resolve(this.discardInProgress).then(() => {
++        if (generation === this.discardGeneration) this.schedule('save-edited');
++      });
++    });
++
+     return () => {
+       offDirty();
+       offMutated();
+       offChanged();
++      offSaveEdited(); // [hwpxxx-android]
+       this.dispose();
+     };
+   }
+@@ -133,6 +148,9 @@ export class AutosaveManager {
      this.cancelTimers();
      this.pendingReason = null;
      this.lastSavedAt = 0;
@@ -1262,7 +1276,7 @@ index 2385683..7474075 100644
      this.current = {
        draftId: meta.draftId ?? this.idFactory(),
        fileName: meta.fileName,
-@@ -206,7 +214,12 @@ export class AutosaveManager {
+@@ -206,7 +224,12 @@ export class AutosaveManager {
      this.cancelTimers();
      this.onStatus?.({ state: 'saving', reason });
      try {
@@ -1276,7 +1290,7 @@ index 2385683..7474075 100644
        const savedAt = this.now();
        const generationAtStart = this.discardGeneration;
        let draft: AutosaveDraft = {
-@@ -217,10 +230,13 @@ export class AutosaveManager {
+@@ -217,10 +240,13 @@ export class AutosaveManager {
          byteLength: bytes.byteLength,
          data: new Uint8Array(bytes),
          dirtyReason: reason,
@@ -1292,6 +1306,21 @@ index 2385683..7474075 100644
        if (this.discardGeneration !== generationAtStart) {
          // 저장 진행 중 discard가 끼어듦 — 방금 저장으로 부활한 draft를 재삭제한다
          await this.deleteDraft(current.draftId, 'discarded-during-save');
+@@ -249,7 +275,13 @@ export class AutosaveManager {
+     this.lastSavedAt = 0;
+     const draftId = this.current?.draftId;
+     if (!draftId) return;
+-    await this.deleteDraft(draftId, reason);
++    // [hwpxxx-android] 키와 보호 표시가 연이어 바뀌면 두 삭제가 모두 끝난 뒤 재예약한다.
++    const deletion = this.discardInProgress
++      ? this.discardInProgress.then(() => this.deleteDraft(draftId, reason))
++      : this.deleteDraft(draftId, reason);
++    this.discardInProgress = deletion;
++    await deletion;
++    if (this.discardInProgress === deletion) this.discardInProgress = null;
+   }
+ 
+   dispose(): void {
 diff --git a/rhwp-studio/src/recovery/autosave-store.ts b/rhwp-studio/src/recovery/autosave-store.ts
 index 82f1291..d785c28 100644
 --- a/rhwp-studio/src/recovery/autosave-store.ts
@@ -1607,6 +1636,163 @@ index 8db9d4f..7515b6a 100644
      } catch (err) {
        const msg = err instanceof Error ? err.message : String(err);
        this.resultMetaEl.textContent = t('dialog.history.resultMetaEl.text.xa25915', { p1: msg });
+diff --git a/rhwp-studio/src/ui/toolbar.ts b/rhwp-studio/src/ui/toolbar.ts
+index 4275bf9..9fd961b 100644
+--- a/rhwp-studio/src/ui/toolbar.ts
++++ b/rhwp-studio/src/ui/toolbar.ts
+@@ -5,7 +5,7 @@ import type { CharProperties, ParaProperties } from '@/core/types';
+ import type { CommandDispatcher } from '@/command/dispatcher';
+ import { userSettings } from '@/core/user-settings';
+ import type { FontSet } from '@/core/user-settings';
+-import { getLocalFonts } from '@/core/local-fonts';
++import { getFontPickerNames, onHostFontsChanged, prepareHostFontCatalog } from '@/core/local-fonts'; // [hwpxxx-android]
+ 
+ import { t } from '../i18n/index.ts';
+ type FontMenuCategory = 'all' | 'current' | 'document' | 'fontSets' | 'system';
+@@ -1014,6 +1014,14 @@ export class Toolbar {
+     this.fontMenu = menu;
+     this.fontName.setAttribute('aria-expanded', 'true');
+     this.renderFontMenu(menu);
++    // [hwpxxx-android] 열린 메뉴도 호스트 글꼴 등록·삭제에 맞춰 갱신한다.
++    const refreshHostFonts = () => {
++      void prepareHostFontCatalog().then(() => {
++        if (this.fontMenu === menu) this.renderFontMenu(menu);
++      });
++    };
++    const stopHostFontUpdates = onHostFontsChanged(refreshHostFonts);
++    refreshHostFonts();
+ 
+     const closeOnPointerDown = (event: PointerEvent) => {
+       const target = event.target;
+@@ -1027,6 +1035,7 @@ export class Toolbar {
+     window.addEventListener('keydown', closeOnKeyDown, true);
+     window.addEventListener('resize', this.closeFontMenu);
+     this.fontMenuCleanup = () => {
++      stopHostFontUpdates();
+       document.removeEventListener('pointerdown', closeOnPointerDown, true);
+       window.removeEventListener('keydown', closeOnKeyDown, true);
+       window.removeEventListener('resize', this.closeFontMenu);
+@@ -1095,14 +1104,14 @@ export class Toolbar {
+       case 'fontSets':
+         return fontSets;
+       case 'system':
+-        return getLocalFonts().map(name => ({ value: name, label: name }));
++        return getFontPickerNames().map(name => ({ value: name, label: name }));
+       case 'all':
+         return this.uniqueFontMenuEntries([
+           ...current,
+           ...documentFonts,
+           ...baseFonts,
+           ...fontSets,
+-          ...getLocalFonts().map(name => ({ value: name, label: name })),
++          ...getFontPickerNames().map(name => ({ value: name, label: name })),
+         ]);
+     }
+   }
+diff --git a/rhwp-studio/tests/hwpxxx-android-font-picker.test.ts b/rhwp-studio/tests/hwpxxx-android-font-picker.test.ts
+index bbda6cd..9c62a8a 100644
+--- a/rhwp-studio/tests/hwpxxx-android-font-picker.test.ts
++++ b/rhwp-studio/tests/hwpxxx-android-font-picker.test.ts
+@@ -115,7 +115,9 @@ test('the picker never owns document fonts: base/document font lists are untouch
+   assert.match(toolbar, /const baseFonts = BASE_FONTS\.map/);
+   assert.equal((toolbar.match(/getFontPickerNames\(\)/g) ?? []).length, 2, 'system and all categories');
+   assert.doesNotMatch(toolbar, /getLocalFonts\(\)/);
+-  assert.match(toolbar, /onHostFontsChanged\(\(\) => \{\s*void prepareHostFontCatalog\(\)\.then\(\(\) => \{\s*if \(this\.fontMenu\) this\.renderFontMenu\(this\.fontMenu\)/);
++  assert.match(toolbar, /prepareHostFontCatalog\(\)\.then\(\(\) => \{\s*if \(this\.fontMenu === menu\) this\.renderFontMenu\(menu\)/);
++  assert.match(toolbar, /onHostFontsChanged\(refreshHostFonts\)/);
++  assert.match(toolbar, /this\.fontMenuCleanup = \(\) => \{\s*stopHostFontUpdates\(\);/);
+   const dialog = root('ui/char-shape-dialog.ts');
+   assert.match(dialog, /const localFonts = getFontPickerNames\(\)/);
+   assert.match(dialog, /if \(this\.fontSelect\.value !== fontName && fontName\)/, 'a document font absent from the list is still shown (option added)');
+diff --git a/rhwp-studio/tests/hwpxxx-android-save-safety.test.ts b/rhwp-studio/tests/hwpxxx-android-save-safety.test.ts
+index 4f3eeec..47b44ce 100644
+--- a/rhwp-studio/tests/hwpxxx-android-save-safety.test.ts
++++ b/rhwp-studio/tests/hwpxxx-android-save-safety.test.ts
+@@ -7,6 +7,8 @@ import { randomUUID } from 'node:crypto';
+ import { register } from 'node:module';
+ import { fileURLToPath } from 'node:url';
+ import { verifyReopenedDocument, type VerifiableDocument } from '../src/hwpxxx/android-save-verify.ts';
++import { DocumentDirtyState } from '../src/core/document-dirty-state.ts';
++import { EventBus } from '../src/core/event-bus.ts';
+ import { AutosaveManager } from '../src/recovery/autosave-manager.ts';
+ import { clearAutosaveDrafts, listAutosaveDrafts, saveAutosaveDraft } from '../src/recovery/autosave-store.ts';
+ import { RecoveryCipher } from '../src/recovery/recovery-crypto.ts';
+@@ -516,11 +518,75 @@ test('종단 시험: 암호 문서 편집 → 실제 AutosaveManager(upstream 
+   } finally { restoredCipher?.dispose(); disableHost(); }
+ });
+ 
++test('암호 저장 중 편집은 기존 복구본 삭제 뒤 새 키로 다시 예약된다', { timeout: 5000 }, async () => {
++  const oldPassword = synthPassword();
++  const newPassword = synthPassword();
++  const { bridge } = openEncrypted(oldPassword);
++  bridge.setRecoveryCipher(await RecoveryCipher.create(oldPassword));
++  const eventBus = new EventBus();
++  const state = new DocumentDirtyState(eventBus);
++  const deletion = Promise.withResolvers<void>();
++  const resaved = Promise.withResolvers<void>();
++  const rows = new Map();
++  g.AndroidStudioHost = { recovery: {
++    saveDraft: async (draft: any) => { rows.set(draft.id, draft); },
++    listDrafts: async () => [...rows.values()],
++    deleteDraft: async (id: string) => { await deletion.promise; rows.delete(id); },
++  } };
++  const manager = new AutosaveManager({
++    exportBytes: () => bridge.exportRecoveryBytes(),
++    isEncrypted: () => bridge.requiresPasswordForSave,
++    protectDraft: (draft) => bridge.recoveryCipher.protect(draft),
++    schedule: { idleDelayMs: 0, recoveryEnabled: false },
++    onStatus: (status) => { if (status.state === 'saved' && status.reason === 'save-edited') resaved.resolve(); },
++    logger: { warn() {}, debug() {} },
++  });
++  const disconnect = manager.connect(eventBus);
++  bridge.onRecoveryProtectionChanged = () => { void manager.discardCurrentDraft('protection-changed'); };
++  try {
++    await manager.beginDocument({ fileName: '암호.hwp', sourceFormat: 'hwp' });
++    state.markDirty('before-save');
++    await manager.flushNow('before-save');
++    const old = [...rows.values()][0];
++    const revision = state.getRevision();
++    const nextCipher = await RecoveryCipher.create(newPassword);
++    bridge.doc.insertText(0, 0, 0, '저장 중 추가한 내용');
++    eventBus.emit('document-mutated');
++    state.markDirty('document-mutated');
++    bridge.setRecoveryCipher(nextCipher);
++    assert.equal(state.markClean('save', revision), false);
++    eventBus.emit('android-save-edited');
++    await new Promise(resolve => setTimeout(resolve, 0));
++    assert.deepEqual([...rows.values()], [old], '기존 복구본 삭제가 먼저 끝나야 한다');
++    deletion.resolve();
++    await resaved.promise;
++
++    assert.equal(state.isDirty(), true);
++    assert.equal(rows.size, 1);
++    const stored = [...rows.values()][0];
++    assert.equal(stored.encrypted, true);
++    assert.ok(unpackProtectedDraftData(stored.data), '비공개 저장소에 보호 봉투로 저장한다');
++    const [draft] = await listAutosaveDrafts();
++    await assert.rejects(RecoveryCipher.unlock(draft, oldPassword), /RECOVERY_AUTH_FAILED/);
++    const unlocked = await RecoveryCipher.unlock(draft, newPassword);
++    const restored = new Doc(unlocked.data);
++    try { assert.match(restored.getTextFileUnicode(), /저장 중 추가한 내용/); }
++    finally { restored.free(); unlocked.cipher.dispose(); }
++  } finally {
++    deletion.resolve();
++    disconnect();
++    bridge.onRecoveryProtectionChanged = undefined;
++    bridge.releaseDocument();
++    disableHost();
++  }
++});
++
+ test('file.ts 호출 순서 보호: 내보내기 직후 검증 → 호스트 저장 검사, 암호 저장은 Android 에서도 upstream 복구 암호를 만들고 비밀번호 보관 호출이 없다', () => {
+   const file = readFileSync(new URL('../src/command/commands/file.ts', import.meta.url), 'utf8');
+   const create = file.slice(file.indexOf('async function createSavePayload'), file.indexOf('function showExportContentLoss'));
+   assert.ok(create.indexOf('verifyAndroidSave(') > 0 && create.indexOf('verifyAndroidSave(') < create.indexOf('runAndroidSaveGuard('), '검증이 끝난 뒤에 호스트 저장 검사를 부른다');
+   assert.ok(!/AndroidPassword/.test(file), '비밀번호 보관 호출이 없다');
++  assert.match(file, /if \(!services\.documentState\.markClean\(reason, revision\) && isAndroidHost\(\)\) \{\s*\/\/[^\n]*\n\s*services\.eventBus\.emit\('android-save-edited'\)/);
+   assert.equal((file.match(/RecoveryCipher\.create\(password\)/g) ?? []).length, 2, '두 저장 흐름 모두 비밀번호로 복구 암호를 만든다');
+   assert.ok(!/RecoveryCipher\.create[^\n]*isAndroidHost|isAndroidHost\(\)[^\n]*RecoveryCipher\.create/.test(file), '복구 암호 생성이 Android 에서 빠지지 않는다');
+ });
 diff --git a/rhwp-studio/tests/toolbar-local-font-options.test.ts b/rhwp-studio/tests/toolbar-local-font-options.test.ts
 index 20e20fb..7f00dc1 100644
 --- a/rhwp-studio/tests/toolbar-local-font-options.test.ts
@@ -1626,7 +1812,7 @@ index 20e20fb..7f00dc1 100644
  
  test('한컴형 글꼴 메뉴는 범주 목록과 기존 글꼴 적용 이벤트를 함께 사용한다', () => {
 diff --git a/rhwp-studio/vite.config.ts b/rhwp-studio/vite.config.ts
-index 58c83bd..c3b65ad 100644
+index f47e3dd..ac9b89a 100644
 --- a/rhwp-studio/vite.config.ts
 +++ b/rhwp-studio/vite.config.ts
 @@ -20,6 +20,14 @@ const useSubsecondWasm = process.env.RHWP_SUBSECOND === '1';
@@ -1644,20 +1830,12 @@ index 58c83bd..c3b65ad 100644
  /**
   * AI 도우미 포함 여부. `RHWP_WITHOUT_AI=1` 이면 `main.ts` 의 동적 import 분기가 tree-shake 되어
   * AI 청크와 제공자 SDK 가 산출물에 남지 않는다.
-@@ -146,7 +154,7 @@ export default defineConfig({
+@@ -148,7 +156,7 @@ export default defineConfig({
          });
        },
      },
--    VitePWA({
-+    ...(withPwa ? [VitePWA({
+-    desktopPublicDir ? null : VitePWA({
++    desktopPublicDir || !withPwa ? null : VitePWA({ // [hwpxxx-android]
        registerType: 'autoUpdate',
        includeAssets: ['favicon.ico', 'icons/*.png'],
        manifest: {
-@@ -197,6 +205,6 @@ export default defineConfig({
-       devOptions: {
-         enabled: false,
-       },
--    }),
-+    })] : []),
-   ],
- });
