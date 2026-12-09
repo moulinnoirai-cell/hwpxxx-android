@@ -102,54 +102,56 @@ const tagUrls = (value, tag) => { if (!tag || value == null || typeof value !== 
 const listeners = new Map();
 function push(tag, frame) { for (const res of listeners.get(tag) || []) res.write('data: ' + JSON.stringify(frame) + '\n\n'); }
 const pushAll = (frame, except) => { for (const tag of listeners.keys()) if (tag !== except) push(tag, frame); };
-// Workspace controller MOCK (workspace-oracle.mjs): CONTRACT.md ops with the implicit origin = the request's session. Off unless /__workspace?enable=1.
+// Mock native ownership and close tokens using the same visible-pane contract.
 let workspace = null, closeTokens = new Map(), rejected = [];
-const initialActions = new Map(), openCreated = new Set();
-const sessionReads = tag => opLog.some(o => o.view === tag && o.op === 'read' && o.ok);
-const broadcastWorkspace = () => { if (workspace) for (const tag of listeners.keys()) push(tag, { kind: 'event', name: 'workspaceChanged', data: workspace.snapshot(tag) }); };
+const broadcastWorkspace = () => { if (workspace) for (const tag of listeners.keys()) if (workspace.has(tag)) push(tag, {kind: 'event', name: 'workspaceChanged', data: workspace.snapshot(tag)}); };
 function workspaceOperation(op, a, origin) {
-  if (!workspace || !origin) throw new Error('지원하지 않는 작업이에요.');
+  if (!workspace?.has(origin)) throw new Error('지원하지 않는 작업이에요.');
   const w = workspace, snap = () => w.snapshot(origin);
-  const changed = result => { const problems = w.checkInvariants(); if (problems.length) throw new Error('workspace oracle invariant: ' + problems.join(',')); broadcastWorkspace(); return result; };
+  const changed = () => {
+    const problems = w.checkInvariants();
+    if (problems.length) throw new Error('workspace oracle invariant: ' + problems.join(','));
+    broadcastWorkspace();
+    return snap();
+  };
+  function askClose(target, recoveryId = null) {
+    if (!target || closeTokens.size) throw new Error('닫기 확인 중이에요.');
+    const token = crypto.randomUUID();
+    closeTokens.set(token, {target, recoveryId});
+    push(target, {kind: 'call', fn: 'AndroidWorkspaceCloseRequest', args: [token]});
+    return snap();
+  }
   switch (op) {
-    case 'workspaceState': return snap();
-    // Canonical initialAction is an OBJECT: {kind:'blank'} | {kind:'open'} | {kind:'recent',recentId}; a non-blank action is returned ONCE per tab.
-    case 'workspaceReady': { const action = initialActions.get(origin) || { kind: 'blank' }; initialActions.delete(origin); return { ...snap(), initialAction: action }; }
-    case 'workspaceInitialDone': {
-      // Mock of the native rule: a cancelled open may drop ONLY the origin tab, and only while it was created for that action, is clean and never read a document.
-      if (a.cancelled === true && openCreated.has(origin) && w.has(origin) && !w.meta.get(origin).dirty && !sessionReads(origin)) { openCreated.delete(origin); w.removeConfirmed(origin); }
-      return changed(snap());
-    }
-    case 'workspaceNew': { const id = crypto.randomUUID(); w.newTab(id, origin); if (a.open === true) { initialActions.set(id, { kind: 'open' }); openCreated.add(id); } return changed(snap()); }
-    case 'workspaceOpenRecent': {
-      if (!/^[A-Za-z0-9_-]{1,128}$/.test(String(a.recentId ?? ''))) throw new Error('최근 문서 정보가 올바르지 않아요.');  // native validates shape/length only; the child resolves it itself
-      const id = crypto.randomUUID(); w.newTab(id, origin); initialActions.set(id, { kind: 'recent', recentId: String(a.recentId) }); return changed(snap());
-    }
-    case 'workspaceSelect': w.select(String(a.id), origin); return changed(snap());
-    case 'workspaceFocus': if (w.visible().includes(origin)) w.setActive(origin); return changed(snap());
-    case 'workspaceSplit': w.setSplit(a.enabled === true, origin); return changed(snap());
-    case 'workspaceMove': w.moveBefore(String(a.id), a.beforeId == null ? null : String(a.beforeId)); return changed(snap());
-    case 'workspaceUpdate': w.update(origin, a); return changed(snap());
-    case 'workspaceClose': {
-      const target = String(a.id); if (!w.has(target)) throw new Error('unknown tab');
-      w.select(target, origin);  // a hidden target is activated before it is asked
-      const token = crypto.randomUUID(); closeTokens.set(token, target); broadcastWorkspace();
-      push(target, { kind: 'call', fn: 'AndroidWorkspaceCloseRequest', args: [token] }); return snap();
-    }
-    case 'workspaceCloseResult': {
-      const target = closeTokens.get(String(a.token));
-      if (!target || target !== origin) { rejected.push({ op, origin, token: String(a.token), reason: target ? 'wrong origin' : 'unknown token' }); return snap(); }
-      closeTokens.delete(String(a.token));
-      if (a.allow === true) { w.removeConfirmed(target); return changed(snap()); }
+    case 'workspaceState': case 'workspaceReady': case 'workspaceShowRecovery': return snap();
+    case 'workspaceFocus': w.setActive(origin); return changed();
+    case 'workspaceSplit':
+      if (closeTokens.size) throw new Error('닫기 확인 중이에요.');
+      if (a.enabled === true && !w.split) { w.splitWith(crypto.randomUUID()); return changed(); }
+      if (a.enabled === false && w.split) return askClose(w.otherId(w.activeId));
       return snap();
+    case 'workspaceUpdate': w.update(origin, a); return changed();
+    case 'workspaceCloseResult': {
+      const token = String(a.token), close = closeTokens.get(token);
+      if (!close || close.target !== origin) {
+        rejected.push({op, origin, token, reason: close ? 'wrong origin' : 'unknown token'});
+        return snap();
+      }
+      closeTokens.delete(token);
+      if (a.allow === true && w.removeConfirmed(origin, close.recoveryId)) inSession(origin, () => drafts.clear());
+      return changed();
     }
+    // Native dialog selection is driven by the test control endpoint.
+    case 'workspaceTestRecover':
+      if (!w.waiting.includes(a.id)) throw new Error('unknown recovery owner');
+      return askClose(w.activeId, a.id);
+    case 'exit': return askClose(origin);
   }
   throw new Error('지원하지 않는 작업이에요.');
 }
 
 function operation(op, a, events) {
   // Same ungated set as MainActivity.UNGATED; read/scan re-check the permission for shared-storage documents below.
-  if (!['status', 'release', 'scan', 'read', 'disconnectFolder', 'abortSave', 'abortPdf', 'listDrafts', 'beginDraft', 'finishDraft', 'abortDraft', 'readDraft', 'discardDraft', 'saveChunk', 'fontList', 'newDocument', 'pickFile', 'fontImport', 'fontImportFolder', 'fontRead', 'fontDelete', 'clipboardRead', 'clipboardWrite', 'startPrint', 'printPageBegin', 'printPageChunk', 'printPageEnd', 'printPageFail', 'beginPdfPage', 'finishPdfPage', 'finishPdf', 'permission', 'exit', 'beginClipboardImage', 'finishClipboardImage', 'takeOpenRequests', 'historyList', 'beginHistory', 'finishHistory', 'readHistory', 'deleteHistory', 'clearHistory', 'recentList', 'recentAdd', 'recentOpen', 'recentRemove', 'recentClear'].includes(op) && !permission) throw new Error('문서에 접근하려면 파일 접근을 허용해 주세요.');
+  if (!['status', 'release', 'scan', 'read', 'disconnectFolder', 'abortSave', 'abortPdf', 'listDrafts', 'beginDraft', 'finishDraft', 'abortDraft', 'readDraft', 'discardDraft', 'saveChunk', 'fontList', 'newDocument', 'pickFile', 'fontImport', 'fontImportFolder', 'fontRead', 'fontDelete', 'clipboardRead', 'clipboardWrite', 'startPrint', 'printPageBegin', 'printPageChunk', 'printPageEnd', 'printPageFail', 'beginPdfPage', 'finishPdfPage', 'finishPdf', 'permission', 'exit', 'beginClipboardImage', 'finishClipboardImage', 'takeOpenRequests', 'discardOpenSelection', 'historyList', 'beginHistory', 'finishHistory', 'readHistory', 'deleteHistory', 'clearHistory', 'recentList', 'recentAdd', 'recentOpen', 'recentRemove', 'recentClear'].includes(op) && !permission) throw new Error('문서에 접근하려면 파일 접근을 허용해 주세요.');
   switch (op) {
     case 'status': return { permission, connectedFolders: termux ? [{ id: 'termux-mock', name: 'Termux · hwpxxx-project', active: true }] : [], volumes: [{ path: volume, name: '내장 저장공간' }], version: '0.2.0', engine: 'rhwp 0.8.7' };
     case 'scan': {
@@ -206,7 +208,12 @@ function operation(op, a, events) {
       if (!png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) throw new Error('PNG 이미지만 복사할 수 있어요.');
       clipboard = { text: u.text, html: u.html, image: png }; return true;
     }
-    case 'takeOpenRequests': return openQueue.splice(0).slice(-4);
+    case 'takeOpenRequests': {
+      const file = openQueue.pop() || null, skipped = openQueue.length;
+      for (const meta of openQueue.splice(0)) selected.delete(meta.id);
+      return {file, skipped};
+    }
+    case 'discardOpenSelection': return selected.delete(a.id);
     case 'historyList': return { entries: [...history.values()].map(h => ({ ...h.meta })), unreadable: historyUnreadable };
     case 'beginHistory': {
       if (cfg.strict && stateUpload) throw new Error('기록을 저장하고 있어요. 잠시 기다려 주세요.');
@@ -411,7 +418,7 @@ http.createServer((req, res) => {
         try {
           const f = (tag && failures.get(tag + '|' + m.op)) || failures.get(m.op);
           if (f && f.times > 0) { f.times--; throw new Error(f.message); }
-          const data = String(m.op).startsWith('workspace') ? workspaceOperation(m.op, m.args || {}, tag) : inSession(tag, () => tagUrls(operation(m.op, m.args || {}, events), tag));
+          const data = (String(m.op).startsWith('workspace') || (m.op === 'exit' && workspace?.has(tag))) ? workspaceOperation(m.op, m.args || {}, tag) : inSession(tag, () => tagUrls(operation(m.op, m.args || {}, events), tag));
           reply = { ok: true, data };
           if (tag && events.some(e => e[0] === 'fontsChanged')) pushAll({ kind: 'event', name: 'fontsChanged', data: true }, tag);
         } catch (e) { reply = { ok: false, error: e.message }; }
@@ -445,35 +452,40 @@ http.createServer((req, res) => {
     return res.end('ok');
   }
   if (url.pathname === '/__openrequest') {  // POST bytes + ?name= : a file another app opened with / shared to the app (content:// handed over by Android)
-    const chunks = []; req.on('data', c => chunks.push(c)); req.on('end', () => inSession(viewTag(), () => { const nameValue = url.searchParams.get('name'), bytes = Buffer.concat(chunks), id = 'saf:' + crypto.randomUUID(); selected.set(id, { name: nameValue, kind: 'document', bytes, format: ext(nameValue), mime: '' }); openQueue.push({ id, name: nameValue, folder: '선택한 파일', size: bytes.length, modified: 0, format: ext(nameValue), mime: '', external: true }); res.end('ok'); })); return;
+    const chunks = []; req.on('data', c => chunks.push(c)); req.on('end', () => inSession(viewTag(), () => { const nameValue = url.searchParams.get('name'), bytes = Buffer.concat(chunks), id = 'saf:' + crypto.randomUUID(); selected.set(id, { name: nameValue, kind: 'document', bytes, format: ext(nameValue), mime: '' }); openQueue.push({ id, name: nameValue, folder: '선택한 파일', size: bytes.length, modified: 0, format: ext(nameValue), mime: '', external: true }); const tag=viewTag(); if(tag)push(tag,{kind:'event',name:'openRequest',data:true}); res.end('ok'); })); return;
   }
   if (url.pathname === '/__log') { res.setHeader('content-type', 'application/json'); const only = url.searchParams.get('view'); return res.end(JSON.stringify({ ops: only == null ? opLog : opLog.filter(o => (o.view || '') === only), printed, clipboard: { text: clipboard.text, html: clipboard.html, imageBytes: clipboard.image ? clipboard.image.length : 0 }, historyIds: [...history.keys()], recentCount: recents.size, pendingHeld: held.length, ...(sessions.size ? { sessions: Object.fromEntries([...sessions].map(([t, v]) => [t, { drafts: [...v.drafts.values()].map(({ bytes, ...d }) => d), blobs: v.blobs.size, uploadOpen: !!v.upload, draftUploadOpen: !!v.draftUpload }])) } : {}) })); }
   if (url.pathname === '/__logclear') { opLog = []; printed.length = 0; return res.end('ok'); }
-  if (url.pathname === '/__reset') { sessions.clear(); workspace = null; initialActions.clear(); openCreated.clear(); closeTokens.clear(); rejected = []; opLog = []; printed.length = 0; failures.clear(); holds.clear(); held.splice(0); pickQueue.length = 0; fontQueue.length = 0; selected.clear(); fonts.clear(); blobs.clear(); newDocuments.clear(); drafts.clear(); upload = pdf = printJob = draftUpload = null; clipboard = { text: '', html: '', image: null }; openQueue.length = 0; history.clear(); recents.clear(); stateUpload = null; historyUnreadable = 0; recentPersistable = true; revokedGrants.clear(); cfg.strict = false; return res.end('ok'); }
+  if (url.pathname === '/__reset') { sessions.clear(); workspace = null; closeTokens.clear(); rejected = []; opLog = []; printed.length = 0; failures.clear(); holds.clear(); held.splice(0); pickQueue.length = 0; fontQueue.length = 0; selected.clear(); fonts.clear(); blobs.clear(); newDocuments.clear(); drafts.clear(); upload = pdf = printJob = draftUpload = null; clipboard = { text: '', html: '', image: null }; openQueue.length = 0; history.clear(); recents.clear(); stateUpload = null; historyUnreadable = 0; recentPersistable = true; revokedGrants.clear(); cfg.strict = false; return res.end('ok'); }
   if (url.pathname === '/__termux') { termux = url.search === '?1'; return res.end('ok'); }
   if (url.pathname === '/__grant') { permission = url.search === '?1'; return res.end('ok'); }
-  if (url.pathname === '/__mock.js') { res.setHeader('content-type', 'text/javascript'); res.setHeader('cache-control', 'no-store'); return res.end(view ? taggedShim(view, !!workspace) : shim); }
+  if (url.pathname === '/__mock.js') { res.setHeader('content-type', 'text/javascript'); res.setHeader('cache-control', 'no-store'); return res.end(view ? taggedShim(view, workspace?.has(view) === true) : shim); }
   if (url.pathname.startsWith('/document/')) { const b = inSession(viewTag(), () => blobs.get(url.pathname.slice(10))); if (!b) { res.statusCode = 403; return res.end(); } return res.end(b); }
   if (url.pathname === '/__events') {  // SSE for a tagged page
     const tag = viewTag(); if (!tag) { res.statusCode = 400; return res.end(); }
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' }); res.write(': open\n\n');
     if (!listeners.has(tag)) listeners.set(tag, new Set()); listeners.get(tag).add(res);
     req.on('close', () => { listeners.get(tag)?.delete(res); if (!listeners.get(tag)?.size) listeners.delete(tag); });
-    if (workspace) push(tag, { kind: 'event', name: 'workspaceChanged', data: workspace.snapshot(tag) });
+    if (workspace?.has(tag)) push(tag, {kind: 'event', name: 'workspaceChanged', data: workspace.snapshot(tag)});
     return;
   }
-  // /__workspace?enable=1&tabs=A,B,C[&split=1]  configure the oracle controller (explicit MOCK; tab ids = view tags) | ?disable=1 | no query = JSON state
   if (url.pathname === '/__workspace') {
     const q = url.searchParams;
     if (q.get('disable') === '1') { workspace = null; closeTokens.clear(); }
     if (q.get('enable') === '1') {
-      workspace = new WorkspaceOracle(Number(q.get('max') || 8)); closeTokens.clear(); rejected = []; initialActions.clear(); openCreated.clear();
-      for (const id of (q.get('tabs') || '').split(',').filter(Boolean)) workspace.createTab(id);
-      if (q.get('split') === '1') workspace.setSplit(true, workspace.primaryId);
-      broadcastWorkspace();
+      const visible = (q.get('panes') || '').split(',').filter(Boolean);
+      const waiting = (q.get('waiting') || '').split(',').filter(Boolean);
+      workspace = new WorkspaceOracle(visible, waiting);
+      closeTokens.clear(); rejected = []; broadcastWorkspace();
     }
+    if (workspace && q.has('focus')) { workspace.setActive(q.get('focus')); broadcastWorkspace(); }
+    if (workspace && q.has('recover')) workspaceOperation('workspaceTestRecover', {id: q.get('recover')}, workspace.activeId);
     res.setHeader('content-type', 'application/json');
-    return res.end(JSON.stringify(workspace ? { enabled: true, ...workspace.snapshot(''), mock: 'workspace-oracle', visible: workspace.visible(), mru: workspace.mru, pendingCloseTokens: closeTokens.size, pendingInitial: Object.fromEntries(initialActions), rejected, connected: [...listeners.keys()], problems: workspace.checkInvariants() } : { enabled: false, connected: [...listeners.keys()] }));
+    return res.end(JSON.stringify(workspace ? {
+      enabled: true, activeId: workspace.activeId, primaryId: workspace.primaryId, secondaryId: workspace.secondaryId,
+      split: workspace.split, visible: workspace.visible(), waiting: workspace.waiting,
+      pendingCloseTokens: closeTokens.size, rejected, connected: [...listeners.keys()], problems: workspace.checkInvariants(),
+    } : {enabled: false, connected: [...listeners.keys()]}));
   }
   if (url.pathname === '/__harness.html') { res.setHeader('content-type', 'text/html; charset=utf-8'); return res.end(fs.readFileSync(new URL('studio-host-harness.html', import.meta.url))); }
   const rel = url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname.slice(1));

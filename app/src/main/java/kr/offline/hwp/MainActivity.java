@@ -27,7 +27,7 @@ import org.json.*;
 public class MainActivity extends Activity {
     private static final String ORIGIN="https://appassets.androidplatform.net";
     /** Operations that never touch shared storage: status, in-memory buffers, the user-selected Termux tree and app-private recovery drafts. */
-    private static final Set<String> UNGATED=new HashSet<>(Arrays.asList("status","release","abortSave","abortPdf","disconnectFolder","scan","read","saveChunk","beginDraft","finishDraft","abortDraft","listDrafts","readDraft","discardDraft","newDocument","fontList","fontRead","fontDelete","clipboardRead","clipboardWrite","beginPdfPage","finishPdfPage","finishPdf","beginClipboardImage","finishClipboardImage","takeOpenRequests","historyList","beginHistory","finishHistory","readHistory","deleteHistory","clearHistory","recentList","recentAdd","recentOpen","recentRemove","recentClear"));
+    private static final Set<String> UNGATED=new HashSet<>(Arrays.asList("status","release","abortSave","abortPdf","disconnectFolder","scan","read","saveChunk","beginDraft","finishDraft","abortDraft","listDrafts","readDraft","discardDraft","newDocument","fontList","fontRead","fontDelete","clipboardRead","clipboardWrite","beginPdfPage","finishPdfPage","finishPdf","beginClipboardImage","finishClipboardImage","takeOpenRequests","discardOpenSelection","historyList","beginHistory","finishHistory","readHistory","deleteHistory","clearHistory","recentList","recentAdd","recentOpen","recentRemove","recentClear"));
     private static final java.util.regex.Pattern OVERSIZE_ID=java.util.regex.Pattern.compile("^\\{\"id\":(\\d+)");
     private static JSONObject obj(Object...v)throws JSONException {JSONObject o=new JSONObject();for(int i=0;i<v.length;i+=2)o.put((String)v[i],v[i+1]);return o;}
     /** Window colour behind the WebView; matches the light and dark page backgrounds. */
@@ -47,9 +47,10 @@ public class MainActivity extends Activity {
     private FrameLayout root;
     private LinearLayout panes;
     private final Map<String,EditorSession> editors=new ConcurrentHashMap<>();
-    /** A never-instantiated restored tab still needs its own expiring close authority. */
-    private final Map<String,String> unloadedOwners=new HashMap<>();
-    private final Map<String,AlertDialog> unloadedCloseDialogs=new HashMap<>();
+    private EditorSession closingEditor;
+    private AlertDialog waitingRecoveryDialog;
+    private boolean offerWaitingRecovery;
+    private boolean waitingRecoveryBusy;
     private final Handler closeHandler=new Handler(Looper.getMainLooper());
     private static final long CLOSE_FALLBACK_MS=15_000;
     private static final String CLOSE_BUSY="닫기 확인 중이에요. 열린 확인 대화상자를 마치거나 잠시 뒤 다시 시도해 주세요.";
@@ -65,10 +66,8 @@ public class MainActivity extends Activity {
     private volatile boolean activityDestroyed;
     private String startupWarning;
     private long savedWorkspaceRevision=-1;
-    private String migrationOwnerId,newPlaceholderId;
-    /** Tabs that had recovery drafts at startup. Their editor may show a blank page before Studio restores the draft, so they never take a delivered document. */
-    private Set<String> startupRecoveryIds=Collections.emptySet();
-    private final ArrayDeque<Intent> deferredIncoming=new ArrayDeque<>();
+    private Intent deferredIncoming;
+    private int skippedIncoming;
     private boolean migrationPending;
     private android.widget.ProgressBar startupProgress;
     private final ExecutorService workspaceIo=Executors.newSingleThreadExecutor();
@@ -88,79 +87,63 @@ public class MainActivity extends Activity {
             workspaceRoots=volumeRoots();services=WorkspaceServices.acquire(getApplicationContext(),workspaceRoots);
             workspaceState=new WorkspaceStateStore(new File(getFilesDir(),"workspace-state"));
             workspace=new WorkspaceModel();
+            WorkspaceModel.State savedLayout=null;
             if(!legacyTests){
                 WorkspaceStateStore.Loaded loaded=workspaceState.load();
-                if(loaded.status==WorkspaceStateStore.Status.OK){
-                    workspace=loaded.model;
-                    if(workspace.isOverLimit())startupWarning="열 수 있는 문서는 "+WorkspaceModel.MAX_TABS+"개까지예요. 이전에 열어 둔 "+workspace.size()+"개는 그대로 두었어요. 새 문서를 열려면 사용하지 않는 탭을 닫아 주세요.";
-                }
+                if(loaded.status==WorkspaceStateStore.Status.OK)savedLayout=loaded.state;
                 else if(loaded.status!=WorkspaceStateStore.Status.ABSENT){
                     startupWarning="이전 작업공간 배치를 읽지 못했어요. 복구 자료는 보존했어요.";
                     try{workspaceState.quarantineInvalid();}catch(IOException preserved){workspaceState=null;}
                 }
             }
-            if(workspace.isEmpty()){UUID id=UUID.randomUUID();workspace.createTab(id);newPlaceholderId=id.toString();}
-            migrationOwnerId=workspace.tabIds().get(0);migrationPending=!legacyTests;
-            if(legacyTests){retainEditor(new EditorSession(migrationOwnerId,"blank"));layoutWorkspace();}
-            else{
-                startupProgress=new android.widget.ProgressBar(this);startupProgress.setContentDescription("복구 자료 확인 중");root.addView(startupProgress,new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,FrameLayout.LayoutParams.WRAP_CONTENT,Gravity.CENTER));
+            migrationPending=!legacyTests;
+            // Publish the migration destination before moving any legacy single-editor draft into it.
+            if(savedLayout==null){
+                workspace.createFirst(UUID.randomUUID());
                 persistWorkspace();
+                savedLayout=workspace.exportState();
             }
-            final String legacyOwner=migrationOwnerId;
-            final boolean canMigrate=!legacyTests&&savedWorkspaceRevision==workspace.persistentRevision();
+            final WorkspaceModel.State previousLayout=savedLayout;
+            final String legacyOwner=savedLayout.primaryId;
+            final boolean canMigrate=!legacyTests&&(savedWorkspaceRevision==workspace.persistentRevision()||workspace.isEmpty());
+            if(legacyTests){
+                retainEditor(new EditorSession(legacyOwner));
+                layoutWorkspace();
+            }else{
+                startupProgress=new android.widget.ProgressBar(this);startupProgress.setContentDescription("복구 자료 확인 중");root.addView(startupProgress,new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,FrameLayout.LayoutParams.WRAP_CONTENT,Gravity.CENTER));
+            }
             workspaceIo.execute(()->{
                 String warning=null;List<String> recoverable=Collections.emptyList();boolean known=false;
                 if(canMigrate)try{services.migrateLegacyDraftsTo(legacyOwner);}catch(IOException preserved){warning="이전 복구 자료를 모두 옮기지 못했어요. 원본 복구 자료는 보존했어요.";}
                 if(!legacyTests)try{recoverable=services.recoverableTabIds();known=true;}catch(IOException preserved){warning="일부 복구 자료를 확인하지 못했어요. 기존 자료는 보존했어요.";}
                 final String recoveryWarning=warning;final List<String> recoverableIds=recoverable;final boolean recoveryKnown=known;
-                if(!legacyTests)runOnUiThread(()->completeStartup(recoverableIds,recoveryKnown,recoveryWarning));
+                if(!legacyTests)runOnUiThread(()->completeStartup(previousLayout,recoverableIds,recoveryKnown,recoveryWarning));
                 sweepPdfCache();ClipboardImageProvider.sweep(MainActivity.this);
             });
             if(!legacyTests&&saved==null)incoming(getIntent());
         }catch(Exception error){new AlertDialog.Builder(this).setMessage("작업공간을 열지 못했어요. 복구 자료는 보존했어요.").setPositiveButton("닫기",(d,w)->finish()).show();}
     }
     @Override protected void onSaveInstanceState(Bundle out){if(requests!=null)out.putInt("workspaceNextPickerCode",requests.nextPickerCode());super.onSaveInstanceState(out);}
-    /**
-     * Restores the tab layout. Only tabs with recovery drafts come back: the layout stores no documents, so any other restored tab would
-     * reopen as an empty "새 문서" next to the document the user is opening. When recovery could not be checked, every tab stays.
-     */
-    private void completeStartup(List<String> recoverableIds,boolean recoveryKnown,String warning){
+    private void completeStartup(WorkspaceModel.State previous, List<String> recoverableIds, boolean recoveryKnown, String warning){
         if(activityDestroyed)return;
         if(warning!=null)startupWarning=warning;
         try{
-            startupRecoveryIds=new HashSet<>(recoverableIds);mergeRecoveryTabs(recoverableIds);
-            if(recoveryKnown)workspace.retainOnly(startupRecoveryIds);
-            // Until its editor reports, a recovery tab says what it is instead of the default "새 문서".
-            for(String id:recoverableIds)workspace.update(id,RECOVERED_TITLE,false,false,false);
+            workspace=WorkspaceModel.recover(previous,recoverableIds,recoveryKnown);
+            if(workspace.isEmpty())workspace.createFirst(UUID.randomUUID());
+            savedWorkspaceRevision=-1;
+            layoutWorkspace();
             persistWorkspace();
-            for(String id:workspace.visibleIds())retainEditor(new EditorSession(id,"blank"));
-            layoutWorkspace();migrationPending=false;
+            migrationPending=false;
             if(startupProgress!=null){root.removeView(startupProgress);startupProgress=null;}
             for(EditorSession editor:editors.values())editor.load();
-            while(!deferredIncoming.isEmpty())incoming(deferredIncoming.removeFirst());
+            offerWaitingRecovery=workspace.pendingCount()>0;
+            offerWaitingRecoveryOnResume();
+            Intent delivery=deferredIncoming;deferredIncoming=null;
+            if(skippedIncoming>0){toast("함께 전달받은 문서 "+skippedIncoming+"개는 열지 않았어요.");skippedIncoming=0;}
+            if(delivery!=null)incoming(delivery);
         }catch(Exception|OutOfMemoryError error){new AlertDialog.Builder(this).setMessage("편집기를 열지 못했어요. 복구 자료는 보존했어요.").setPositiveButton("닫기",(d,w)->finish()).show();}
     }
-    /** Discover only opaque recovery owners. Reading actual draft contents stays inside that owner's session. */
-    private void mergeRecoveryTabs(List<String> recoveryIds){
-        if(recoveryIds.isEmpty())return;
-        WorkspaceModel.State before=workspace.exportState();
-        boolean dropPlaceholder=newPlaceholderId!=null&&workspace.size()==1&&workspace.contains(newPlaceholderId)&&!recoveryIds.contains(newPlaceholderId);
-        if(dropPlaceholder)workspace.removeConfirmed(newPlaceholderId);
-        int pending=0;boolean added=false;
-        for(String id:recoveryIds){if(workspace.contains(id))continue;if(workspace.canCreateTab()){workspace.createTab(UUID.fromString(id));added=true;}else pending++;}
-        if(added){
-            List<String> ids=workspace.tabIds(),recent=new ArrayList<>(before.recentIds);
-            for(String id:ids)if(!recent.contains(id))recent.add(id);
-            recent.retainAll(ids);
-            String primary=dropPlaceholder?ids.get(0):before.primaryId;
-            workspace=WorkspaceModel.restore(new WorkspaceModel.State(ids,dropPlaceholder?primary:before.activeId,primary,dropPlaceholder?null:before.secondaryId,!dropPlaceholder&&before.split,recent));
-            savedWorkspaceRevision=-1;
-        }
-        if(pending>0)startupWarning="열 수 있는 문서는 5개까지예요. 추가 복구 자료는 보존했어요. 사용하지 않는 탭을 닫고 앱을 다시 열어 주세요.";
-    }
     private void retainEditor(EditorSession editor){
-        String unloadedOwner=unloadedOwners.remove(editor.tabId);if(unloadedOwner!=null)requests.removeSession(unloadedOwner);
-        AlertDialog unloadedDialog=unloadedCloseDialogs.remove(editor.tabId);if(unloadedDialog!=null)unloadedDialog.cancel();
         editors.put(editor.tabId,editor);
         try{if(!migrationPending)editor.load();}catch(RuntimeException|OutOfMemoryError error){editors.remove(editor.tabId,editor);editor.dispose();throw error;}
     }
@@ -170,14 +153,20 @@ public class MainActivity extends Activity {
         for(EditorSession editor:editors.values())editor.roots=current;
         return current;
     }
-    private EditorSession activeEditor(){return workspace==null?null:editors.get(workspace.activeId());}
+    private EditorSession activeEditor(){
+        String active=workspace==null?null:workspace.activeId();
+        return active==null?null:editors.get(active);
+    }
     private JSONObject snapshot(EditorSession self)throws JSONException {
         if(legacyTests)return obj("enabled",false);
-        JSONArray tabs=new JSONArray();for(WorkspaceModel.Tab tab:workspace.snapshot().tabs())tabs.put(obj("id",tab.id,"title",tab.title,"dirty",tab.dirty,"encrypted",tab.encrypted,"ready",tab.ready));
-        return obj("enabled",true,"selfId",self.tabId,"tabs",tabs,"activeId",workspace.activeId(),"primaryId",workspace.primaryId(),"secondaryId",workspace.secondaryId()==null?JSONObject.NULL:workspace.secondaryId(),"split",workspace.secondaryId()!=null,"maxTabs",WorkspaceModel.MAX_TABS);
+        WorkspaceModel.Document document=workspace.document(self.tabId);
+        return obj("enabled",true,"selfId",self.tabId,"activeId",workspace.activeId(),"split",workspace.isSplit(),
+            "title",document.title,"dirty",document.dirty,"encrypted",document.encrypted,"ready",document.ready,
+            "pendingRecovery",workspace.pendingCount());
     }
     private void persistWorkspace(){
         if(legacyTests||workspaceState==null||workspace==null||workspace.persistentRevision()==savedWorkspaceRevision)return;
+        if(workspace.isEmpty()&&workspace.pendingCount()>0)return;
         try{workspaceState.save(workspace);savedWorkspaceRevision=workspace.persistentRevision();}catch(IOException error){String warning="작업공간 배치를 저장하지 못했어요. 문서는 그대로예요.";EditorSession active=activeEditor();if(active!=null&&active.started)active.event("hostError",JSONObject.quote(warning));else startupWarning=warning;}
     }
     private void changed(){
@@ -192,20 +181,15 @@ public class MainActivity extends Activity {
         if(warning!=null)active.event("hostError",JSONObject.quote(warning));
     }
     private void broadcastEvent(String name,Object data){runOnUiThread(()->{for(EditorSession editor:editors.values())editor.event(name,data);});}
-    /** Reorder never reaches here: pane assignments and WebViews remain untouched during dragging. */
+    /** Keep the neighbouring WebView attached throughout pane changes. */
     private void layoutWorkspace(){
         arrangingPanes=true;
         try{
             List<String> wanted=workspace.visibleIds();
-            for(String id:wanted)if(!editors.containsKey(id))try{retainEditor(new EditorSession(id,"blank"));}catch(Exception|OutOfMemoryError unavailable){
-                workspace.update(id,RECOVERED_TITLE,false,false,false);
-                android.widget.Toast.makeText(this,"문서를 열지 못했어요. 복구 자료는 보존했어요. 다른 문서를 저장한 뒤 다시 선택하거나 탭을 닫아 주세요.",android.widget.Toast.LENGTH_LONG).show();
+            for(String id:wanted)if(!editors.containsKey(id))try{retainEditor(new EditorSession(id));}catch(Exception|OutOfMemoryError unavailable){
+                workspace.deferUnavailable(id);
+                toast("문서를 열지 못했어요. 복구 자료는 보존했어요. 대기 복구 문서에서 다시 열거나 앱을 다시 열어 주세요.");
             }
-            for(EditorSession editor:editors.values())if(editor.visible&&!wanted.contains(editor.tabId)){
-                editor.visible=false;editor.event("pause",Boolean.TRUE);
-                if(editor.web!=null){editor.web.clearFocus();editor.pauseWebUnlessPrinting();}
-            }
-            // Keep an unchanged pane attached, including when its neighbour is replaced or closed.
             Set<WebView> retained=new HashSet<>();for(String id:wanted){EditorSession editor=editors.get(id);if(editor!=null&&editor.web!=null)retained.add(editor.web);}
             for(int i=panes.getChildCount()-1;i>=0;i--)if(!retained.contains(panes.getChildAt(i)))panes.removeViewAt(i);
             int position=0;
@@ -221,20 +205,12 @@ public class MainActivity extends Activity {
         }finally{arrangingPanes=false;}
     }
     private void focusSession(EditorSession editor){
-        if(arrangingPanes||!isLive(editor)||!editor.visible||workspace==null||editor.tabId.equals(workspace.activeId()))return;
+        if(arrangingPanes||closingEditor!=null||!isLive(editor)||!editor.visible||workspace==null||editor.tabId.equals(workspace.activeId()))return;
         workspace.setActive(editor.tabId);if(editor.web!=null&&!editor.web.hasFocus())editor.web.requestFocus();changed();
     }
-    private EditorSession newEditor(EditorSession origin,String initialAction)throws Exception {
-        if(!workspace.canCreateTab())throw new IOException("문서는 5개까지 열 수 있어요. 사용하지 않는 탭을 닫아 주세요.");
-        UUID uuid=UUID.randomUUID();String id=uuid.toString();
-        EditorSession editor=new EditorSession(id,initialAction);
-        if(!workspace.createTab(uuid,origin==null?workspace.activeId():origin.tabId)){editor.dispose();throw new IOException("새 문서 탭을 만들지 못했어요.");}
-        try{retainEditor(editor);}catch(RuntimeException|OutOfMemoryError error){workspace.removeConfirmed(id);layoutWorkspace();changed();throw error;}
-        layoutWorkspace();changed();return editor;
-    }
     private void splitWithNewEditor(EditorSession origin)throws Exception {
-        UUID uuid=UUID.randomUUID();EditorSession editor=new EditorSession(uuid.toString(),"blank");
-        if(!workspace.splitWithNewTab(uuid,origin.tabId)){editor.dispose();throw new IOException("분할할 문서 탭을 만들지 못했어요.");}
+        UUID uuid=UUID.randomUUID();EditorSession editor=new EditorSession(uuid.toString());
+        if(!workspace.splitWithNewDocument(uuid,origin.tabId)){editor.dispose();throw new IOException("화면을 나누지 못했어요.");}
         try{retainEditor(editor);}catch(RuntimeException|OutOfMemoryError error){workspace.removeConfirmed(editor.tabId);layoutWorkspace();changed();throw error;}
         layoutWorkspace();changed();
     }
@@ -244,44 +220,30 @@ public class MainActivity extends Activity {
             if(op.equals("workspaceState")){origin.reply(request,snapshot(origin),null);showStartupWarnings();return;}
             if(legacyTests){origin.reply(request,obj("enabled",false),null);return;}
             switch(op){
-                case "workspaceReady": {
-                    JSONObject data=snapshot(origin),action=obj("kind",origin.initialAction);
-                    if(origin.initialRecentId!=null)action.put("recentId",origin.initialRecentId);
-                    data.put("initialAction",action);origin.initialAction="blank";origin.initialRecentId=null;
-                    origin.hostReady=true;origin.reply(request,data,null);showStartupWarnings();return;
-                }
-                case "workspaceNew":newEditor(origin,args.optBoolean("open",false)?"open":"blank");break;
-                case "workspaceOpenRecent": {String id=args.optString("recentId",args.optString("id",""));if(!HostState.validRecentId(id))throw new IOException("최근 문서 ID가 올바르지 않아요.");EditorSession editor=newEditor(origin,"recent");editor.initialRecentId=id;break;}
-                case "workspaceSelect": {
-                    String target=WorkspaceModel.canonicalId(args.getString("id"));
-                    if(target!=null&&workspace.contains(target)&&!editors.containsKey(target))retainEditor(new EditorSession(target,"blank"));
-                    workspace.select(target,origin.tabId);layoutWorkspace();changed();break;
-                }
+                case "workspaceReady":
+                    origin.hostReady=true;origin.reply(request,snapshot(origin),null);showStartupWarnings();return;
                 case "workspaceFocus":focusSession(origin);break;
-                case "workspaceMove":workspace.moveBefore(args.getString("id"),args.isNull("beforeId")?null:args.optString("beforeId",null));changed();break;
                 case "workspaceSplit": {
+                    if(closingEditor!=null)throw new IOException(CLOSE_BUSY);
                     boolean enabled=args.optBoolean("enabled",false);
-                    WorkspaceModel.SplitResult result=workspace.setSplit(enabled,origin.tabId);
-                    if(result==WorkspaceModel.SplitResult.NEEDS_NEW_TAB)splitWithNewEditor(origin);
-                    else if(result==WorkspaceModel.SplitResult.REJECTED)throw new IOException("분할할 문서 탭을 찾지 못했어요.");
-                    else{layoutWorkspace();changed();}break;
+                    if(enabled&&!workspace.isSplit())splitWithNewEditor(origin);
+                    if(!enabled&&workspace.isSplit())requestClose(editors.get(workspace.otherId(workspace.activeId())),null);
+                    break;
                 }
-                case "workspaceUpdate": {
-                    boolean ready=args.optBoolean("ready",false);
-                    if(ready){origin.stateReported=true;origin.blankDocument=args.optBoolean("blank",false);}
-                    workspace.update(origin.tabId,args.optString("title","새 문서"),args.optBoolean("dirty",false),args.optBoolean("encrypted",false),ready);changed();break;
-                }
-                case "workspaceClose":requestClose(args.getString("id"),origin);break;
+                case "workspaceUpdate":
+                    if(workspace.update(origin.tabId,args.optString("title","새 문서"),args.optBoolean("dirty",false),
+                            args.optBoolean("encrypted",false),args.optBoolean("ready",false)))changed();
+                    break;
+                case "workspaceShowRecovery":showWaitingRecovery();break;
                 case "workspaceCloseResult": {
                     String token=args.optString("token","");
                     if(args.optBoolean("unavailable",false)){offerNativeClose(origin,token);break;}
                     String target=requests.consumeClose(origin.sessionId,token);
-                    if(target!=null&&target.equals(origin.tabId)){if(token.equals(origin.pendingCloseToken))origin.pendingCloseToken=null;if(args.optBoolean("allow",false))closeAfterConsent(origin);}break;
-                }
-                case "workspaceInitialDone": {
-                    boolean createdForOpen=origin.initialOpenPending;origin.initialOpenPending=false;
-                    WorkspaceModel.Tab tab=workspace.tab(origin.tabId);
-                    if(createdForOpen&&args.optBoolean("cancelled",false)&&tab!=null&&!tab.dirty&&!origin.hasOpenedContent&&origin.documents.isEmpty()&&origin.selectedFiles.size()==0&&origin.newDocuments.size()==0&&origin.pendingOpens.isEmpty())requestClose(origin.tabId,origin);
+                    if(target!=null&&target.equals(origin.tabId)&&token.equals(origin.pendingCloseToken)){
+                        origin.pendingCloseToken=null;
+                        if(args.optBoolean("allow",false))removeConfirmed(origin);
+                        else endClose(origin);
+                    }
                     break;
                 }
                 default:throw new IOException("지원하지 않는 작업공간 요청이에요.");
@@ -290,14 +252,32 @@ public class MainActivity extends Activity {
         }catch(OutOfMemoryError error){origin.reply(request,null,"메모리가 부족해 새 문서를 열지 못했어요. 편집 중인 문서를 저장해 주세요.");}
         catch(Exception error){origin.reply(request,null,error.getMessage()==null?"작업공간 요청을 완료하지 못했어요.":error.getMessage());}
     }
-    private void requestClose(String tabId,EditorSession origin)throws Exception {
-        String canonical=WorkspaceModel.canonicalId(tabId);
-        if(canonical==null||!workspace.contains(canonical))throw new IOException("문서 탭을 찾지 못했어요.");
-        EditorSession target=editors.get(canonical);
-        if(target==null){requestUnloadedClose(canonical);return;}
-        if(!isLive(target))throw new IOException("문서 탭을 다시 확인해 주세요.");
-        if(requests.hasPendingClose(target.sessionId)||!target.nativeDialogs.isEmpty())throw new IOException(CLOSE_BUSY);
-        workspace.select(canonical,origin==null?workspace.activeId():origin.tabId);layoutWorkspace();changed();
+    private void requestClose(EditorSession target,String recoveryId)throws IOException {
+        if(target==null||!isLive(target))throw new IOException("문서를 다시 확인해 주세요.");
+        if(closingEditor!=null||!target.nativeDialogs.isEmpty())throw new IOException(CLOSE_BUSY);
+        if(recoveryId!=null&&(waitingRecoveryBusy||!workspace.isPending(recoveryId)))throw new IOException("대기 복구 문서를 다시 확인해 주세요.");
+        closingEditor=target;target.replacementRecoveryId=recoveryId;
+        target.web.requestFocus();
+        // Ask about all existing recovery before asking Studio to save or discard the current document.
+        // A later cancellation must not follow Studio's deletion of the current draft.
+        try{target.io.execute(()->{
+            List<String> names=recoveryNames(target.tabId);
+            runOnUiThread(()->{
+                if(!isLive(target)||closingEditor!=target)return;
+                if(names!=null&&names.isEmpty()){requestStudioClose(target);return;}
+                AlertDialog dialog=new AlertDialog.Builder(this).setTitle("문서 닫기")
+                    .setMessage(recoveryNotice(names)+" 계속할까요?")
+                    .setNegativeButton("취소",(d,w)->endClose(target))
+                    .setPositiveButton("계속",(d,w)->requestStudioClose(target)).create();
+                target.nativeDialogs.add(dialog);
+                dialog.setOnCancelListener(d->endClose(target));
+                dialog.setOnDismissListener(d->target.nativeDialogs.remove(dialog));
+                focusCancel(dialog);dialog.show();
+            });
+        });}catch(RejectedExecutionException closing){endClose(target);throw new IOException(CLOSE_BUSY);}
+    }
+    private void requestStudioClose(EditorSession target){
+        if(!isLive(target)||closingEditor!=target)return;
         String token=requests.requestClose(target.tabId,target.sessionId);target.pendingCloseToken=token;
         // Revoke the JS token before offering a native fallback. A late Core answer cannot answer that dialog.
         closeHandler.postDelayed(()->offerNativeClose(target,token),CLOSE_FALLBACK_MS);
@@ -307,7 +287,7 @@ public class MainActivity extends Activity {
             +"var core=window.rhwpStudio&&window.rhwpStudio.android;if(core&&typeof core.confirmClose==='function'){Promise.resolve().then(function(){return core.confirmClose();}).then(function(allow){answer(allow,false);},function(){answer(false,true);});return 'core';}"
             +"}catch(error){}return 'unavailable';})()";
         try{target.web.evaluateJavascript(script,value->{
-            if("\"dialog\"".equals(value)){if(isLive(target)&&requests.consumeClose(target.sessionId,token)!=null){if(token.equals(target.pendingCloseToken))target.pendingCloseToken=null;showCloseError(new IOException(CLOSE_BUSY));}}
+            if("\"dialog\"".equals(value)){if(isLive(target)&&requests.consumeClose(target.sessionId,token)!=null){endClose(target);showCloseError(new IOException(CLOSE_BUSY));}}
             else if(!"\"workspace\"".equals(value)&&!"\"core\"".equals(value))offerNativeClose(target,token);
         });}
         catch(RuntimeException unavailable){offerNativeClose(target,token);}
@@ -316,7 +296,7 @@ public class MainActivity extends Activity {
     private void offerNativeClose(EditorSession target,String token){
         if(!isLive(target)||!token.equals(target.pendingCloseToken))return;
         if(!requests.isPendingClose(target.sessionId,token)){
-            target.pendingCloseToken=null;showCloseError(new IOException("닫기 확인 시간이 지났어요. 확인 대화상자를 마친 뒤 다시 닫아 주세요."));return;
+            endClose(target);showCloseError(new IOException("닫기 확인 시간이 지났어요. 확인 대화상자를 마친 뒤 다시 닫아 주세요."));return;
         }
         if(!activityResumed||!target.nativeDialogs.isEmpty()){closeHandler.postDelayed(()->offerNativeClose(target,token),CLOSE_FALLBACK_MS);return;}
         final long probe=++target.closeProbe;
@@ -335,62 +315,38 @@ public class MainActivity extends Activity {
         if(!activityResumed){closeHandler.postDelayed(()->offerNativeClose(target,token),CLOSE_FALLBACK_MS);return;}
         if(!target.nativeDialogs.isEmpty()){closeHandler.postDelayed(()->offerNativeClose(target,token),CLOSE_FALLBACK_MS);return;}
         requests.consumeClose(target.sessionId,token);target.pendingCloseToken=null;target.closeFallbackRequired=true;target.closeProbe++;
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("문서 탭 닫기")
-            .setMessage("편집기의 응답을 확인하지 못했어요. 이 탭을 닫으면 저장하지 않은 변경사항과 이 탭의 복구 자료가 함께 지워져요. 탭을 닫을까요?")
-            .setNegativeButton("취소",(d,w)->{})
-            .setPositiveButton("탭 닫기",(d,w)->{if(isLive(target))removeConfirmed(target,true);}).create();
-        target.nativeDialogs.add(dialog);dialog.setOnDismissListener(d->target.nativeDialogs.remove(dialog));
-        dialog.setOnShowListener(d->{dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setFocusableInTouchMode(true);dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus();});dialog.show();
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("문서 닫기")
+            .setMessage("편집기의 응답을 확인하지 못했어요. 문서를 닫으면 저장하지 않은 변경사항과 이 칸의 복구 자료가 지워져요. 문서를 닫을까요?")
+            .setNegativeButton("취소",(d,w)->endClose(target))
+            .setPositiveButton("문서 닫기",(d,w)->removeConfirmed(target)).create();
+        target.nativeDialogs.add(dialog);
+        dialog.setOnCancelListener(d->endClose(target));
+        dialog.setOnDismissListener(d->target.nativeDialogs.remove(dialog));
+        focusCancel(dialog);dialog.show();
     }
-    private void requestUnloadedClose(String tabId)throws IOException {
-        String owner=unloadedOwners.get(tabId);if(owner==null){owner=UUID.randomUUID().toString();unloadedOwners.put(tabId,owner);}
-        if(requests.hasPendingClose(owner)||unloadedCloseDialogs.containsKey(tabId))throw new IOException(CLOSE_BUSY);
-        final String instance=owner,token=requests.requestClose(tabId,owner);
-        String notice=recoveryNotice(recoveryNames(tabId));
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("문서 탭 닫기")
-            .setMessage(notice.isEmpty()?"아직 열지 않은 문서 탭을 닫을까요?":"아직 열지 않은 문서 탭을 닫을까요? "+notice)
-            .setNegativeButton("취소",(d,w)->{})
-            .setPositiveButton("탭 닫기",(d,w)->{
-                if(!activityDestroyed&&workspace.contains(tabId)&&editors.get(tabId)==null&&instance.equals(unloadedOwners.get(tabId))&&requests.isPendingClose(instance,token)){
-                    requests.consumeClose(instance,token);requests.removeSession(instance);unloadedOwners.remove(tabId);workspace.removeConfirmed(tabId);discardTabRecoveryLater(tabId);finishCloseLayout();
-                }else if(!activityDestroyed)showCloseError(new IOException("닫기 확인 시간이 지났어요. 문서 탭을 다시 확인한 뒤 닫아 주세요."));
-            }).create();
-        unloadedCloseDialogs.put(tabId,dialog);
-        dialog.setOnDismissListener(d->{if(unloadedCloseDialogs.get(tabId)==dialog)unloadedCloseDialogs.remove(tabId);requests.consumeClose(instance,token);});
-        dialog.setOnShowListener(d->{dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setFocusableInTouchMode(true);dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus();});dialog.show();
+    private static void focusCancel(AlertDialog dialog){
+        dialog.setOnShowListener(d->{dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setFocusableInTouchMode(true);dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus();});
     }
-    /** discardRecovery: the user agreed to close, so the tab's recovery goes with it and the tab never reappears at the next start. */
-    private void removeConfirmed(EditorSession editor,boolean discardRecovery){
-        if(!isLive(editor))return;
-        if(legacyTests){finish();return;}
-        workspace.removeConfirmed(editor.tabId);editors.remove(editor.tabId);editor.dispose(discardRecovery);finishCloseLayout();
+    private void endClose(EditorSession target){
+        if(closingEditor!=target)return;
+        if(target.pendingCloseToken!=null)requests.consumeClose(target.sessionId,target.pendingCloseToken);
+        target.pendingCloseToken=null;target.replacementRecoveryId=null;closingEditor=null;
+        EditorSession active=activeEditor();if(active!=null&&active.web!=null)active.web.requestFocus();
     }
-    /**
-     * Studio allowed the close (saved, clean, or the user chose to discard), which already settled its current document's recovery.
-     * Closing deletes all of the tab's recovery, so drafts it still holds for other documents are named and confirmed first.
-     * The check runs on the editor's IO thread, after any draft write it has queued.
-     */
-    private void closeAfterConsent(EditorSession editor){
-        final String tabId=editor.tabId;
-        try{editor.io.execute(()->{
-            final List<String> names=recoveryNames(tabId);
-            runOnUiThread(()->{
-                if(!isLive(editor))return;
-                if(names!=null&&names.isEmpty()){removeConfirmed(editor,true);return;}
-                AlertDialog dialog=new AlertDialog.Builder(this).setTitle("문서 탭 닫기")
-                    .setMessage(recoveryNotice(names)+" 탭을 닫을까요?")
-                    .setNegativeButton("취소",(d,w)->{})
-                    .setPositiveButton("지우고 닫기",(d,w)->{if(isLive(editor))removeConfirmed(editor,true);}).create();
-                editor.nativeDialogs.add(dialog);dialog.setOnDismissListener(d->editor.nativeDialogs.remove(dialog));
-                dialog.setOnShowListener(d->{dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setFocusableInTouchMode(true);dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus();});dialog.show();
-            });
-        });}catch(RejectedExecutionException closing){removeConfirmed(editor,true);}
+    private void removeConfirmed(EditorSession editor){
+        if(!isLive(editor)||closingEditor!=editor)return;
+        String recoveryId=editor.replacementRecoveryId;
+        if(recoveryId==null)workspace.removeConfirmed(editor.tabId);
+        else if(!workspace.replaceConfirmed(editor.tabId,recoveryId)){
+            endClose(editor);toast("대기 복구 문서를 다시 확인해 주세요.");return;
+        }
+        closingEditor=null;editors.remove(editor.tabId);editor.dispose(true);
+        if(workspace.isEmpty()){persistWorkspace();finish();return;}
+        layoutWorkspace();changed();
     }
-    /** Names of the recovery drafts a tab holds, for a close prompt; null when they could not be read. */
     private List<String> recoveryNames(String tabId){try{return services.tabRecoveryNames(tabId);}catch(IOException|RuntimeException unreadable){return null;}}
-    /** What closing deletes besides the open document: "" when the tab holds no recovery. */
     static String recoveryNotice(List<String> names){
-        if(names==null)return "이 탭의 복구 자료도 함께 지워져요.";
+        if(names==null)return "이 칸의 복구 자료도 함께 지워져요.";
         if(names.isEmpty())return "";
         StringBuilder list=new StringBuilder();
         for(int i=0;i<Math.min(3,names.size());i++){
@@ -399,23 +355,91 @@ public class MainActivity extends Activity {
             if(list.length()>0)list.append(", ");list.append(name);
         }
         if(names.size()>3)list.append(" 외 ").append(names.size()-3).append("개");
-        return "이 탭에 저장하지 않은 복구 자료 "+names.size()+"개("+list+")도 함께 지워져요.";
+        return "이 칸에 저장하지 않은 복구 자료 "+names.size()+"개("+list+")도 함께 지워져요.";
     }
-    private void discardTabRecoveryLater(String tabId){
-        try{workspaceIo.execute(()->{try{services.discardTabRecovery(tabId);}catch(IOException|RuntimeException kept){/* reappears as "복구 문서" at the next start */}});}
-        catch(RejectedExecutionException closing){}
+    private void toast(String message){android.widget.Toast.makeText(this,message,android.widget.Toast.LENGTH_LONG).show();}
+    private void offerWaitingRecoveryOnResume(){
+        if(activityResumed&&offerWaitingRecovery){
+            offerWaitingRecovery=false;
+            showWaitingRecovery();
+        }
     }
-    private void finishCloseLayout(){
-        if(workspace.isEmpty()){persistWorkspace();finish();return;}
-        layoutWorkspace();changed();
+    private void showWaitingRecovery(){
+        List<String> ids=workspace.pendingIds();
+        if(ids.isEmpty()||waitingRecoveryBusy||waitingRecoveryDialog!=null)return;
+        waitingRecoveryBusy=true;
+        workspaceIo.execute(()->{
+            String[] labels=new String[ids.size()];
+            for(int i=0;i<ids.size();i++){
+                List<String> names=recoveryNames(ids.get(i));
+                String name=names==null||names.isEmpty()?"":WorkspaceModel.sanitize(names.get(0));
+                labels[i]=name.isEmpty()?"복구 문서 "+(i+1):name+(names.size()>1?" 외 "+(names.size()-1)+"개":"");
+            }
+            runOnUiThread(()->{
+                waitingRecoveryBusy=false;
+                if(activityDestroyed||isFinishing())return;
+                if(!activityResumed){offerWaitingRecovery=true;return;}
+                if(!ids.equals(workspace.pendingIds())){showWaitingRecovery();return;}
+                int[] selected={-1};
+                AlertDialog dialog=new AlertDialog.Builder(this).setTitle("복구할 문서가 "+ids.size()+"개 더 있어요")
+                    .setSingleChoiceItems(labels,-1,(d,w)->{selected[0]=w;((AlertDialog)d).getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);})
+                    .setPositiveButton("열기",(d,w)->{
+                        waitingRecoveryDialog=null;
+                        if(selected[0]>=0)openWaitingRecovery(ids.get(selected[0]));
+                    })
+                    .setNeutralButton("모두 버리기",(d,w)->confirmDiscardWaiting(ids))
+                    .setNegativeButton("나중에",(d,w)->{}).create();
+                trackRecoveryDialog(dialog);
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+            });
+        });
+    }
+    private void openWaitingRecovery(String id){
+        if(workspace.openPendingInEmptyWorkspace(id)){
+            layoutWorkspace();changed();
+            if(workspace.isEmpty())closeHandler.post(this::showWaitingRecovery);
+            return;
+        }
+        try{requestClose(activeEditor(),id);}catch(IOException error){showCloseError(error);}
+    }
+    private void trackRecoveryDialog(AlertDialog dialog){
+        waitingRecoveryDialog=dialog;
+        dialog.setOnDismissListener(d->{if(waitingRecoveryDialog==dialog)waitingRecoveryDialog=null;});
+        focusCancel(dialog);dialog.show();
+    }
+    private void confirmDiscardWaiting(List<String> ids){
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("대기 복구 문서 버리기")
+            .setMessage("대기 중인 복구 문서의 자료를 모두 지울까요?")
+            .setNegativeButton("취소",(d,w)->{})
+            .setPositiveButton("모두 버리기",(d,w)->discardWaiting(ids)).create();
+        trackRecoveryDialog(dialog);
+    }
+    private void discardWaiting(List<String> ids){
+        if(waitingRecoveryBusy||closingEditor!=null){toast(CLOSE_BUSY);return;}
+        List<String> confirmed=new ArrayList<>(ids);confirmed.retainAll(workspace.pendingIds());
+        waitingRecoveryBusy=true;
+        workspaceIo.execute(()->{
+            List<String> discarded=new ArrayList<>();
+            for(String id:confirmed)try{
+                services.discardTabRecovery(id);
+                if(!services.hasRecoverableTab(id))discarded.add(id);
+            }catch(IOException|RuntimeException kept){/* leave the owner in the waiting list */}
+            runOnUiThread(()->{
+                waitingRecoveryBusy=false;
+                if(activityDestroyed)return;
+                for(String id:discarded)workspace.removePending(id);
+                changed();
+                if(discarded.size()!=confirmed.size())toast("일부 복구 자료를 지우지 못했어요.");
+            });
+        });
     }
     private void rendererGone(EditorSession editor){
         if(!isLive(editor))return;
-        // Hidden documents keep only their recovery identity until selected again; no hidden WASM startup.
+        if(closingEditor==editor)closingEditor=null;
         editors.remove(editor.tabId);editor.dispose();
         if(legacyTests){finish();return;}
         workspace.update(editor.tabId,RECOVERED_TITLE,false,false,false);
-        if(workspace.isVisible(editor.tabId))layoutWorkspace();
+        layoutWorkspace();
         changed();
     }
     private void launchPicker(EditorSession owner,Intent intent,int localCode){
@@ -437,41 +461,27 @@ public class MainActivity extends Activity {
     private void incoming(Intent intent){
         if(intent==null||!HostIntents.acceptableIncomingAction(intent.getAction()))return;
         if(intent.getData()==null&&!(intent.getParcelableExtra(Intent.EXTRA_STREAM) instanceof Uri))return;
-        if(migrationPending){if(deferredIncoming.size()<WorkspaceModel.MAX_TABS)deferredIncoming.addLast(intent);else startupWarning="전달받은 문서가 너무 많아요. 복구가 끝난 뒤 파일 앱에서 다시 열어 주세요.";return;}
+        if(migrationPending){if(deferredIncoming!=null)skippedIncoming++;deferredIncoming=intent;return;}
+        if(workspace==null){toast("전달받은 문서를 열지 못했어요.");return;}
         try{
-            EditorSession blank=blankForIncoming();
-            if(blank!=null){
-                if(blank!=activeEditor()){workspace.select(blank.tabId,workspace.activeId());layoutWorkspace();changed();}
-                blank.incomingClaimed=true;blank.handleIncoming(intent);return;
+            EditorSession owner=activeEditor();
+            if(owner==null&&!isFinishing()){
+                if(workspace.isEmpty())workspace.createFirst(UUID.randomUUID());
+                layoutWorkspace();changed();owner=activeEditor();
             }
-            EditorSession owner=newEditor(activeEditor(),"blank");owner.handleIncoming(intent);
-        }
-        catch(Exception|OutOfMemoryError error){EditorSession active=activeEditor();if(active!=null)active.event("hostError",JSONObject.quote(error.getMessage()==null?"전달받은 문서를 열지 못했어요.":error.getMessage()));}
-    }
-    /**
-     * A tab holding nothing but a blank document, so a delivered file opens there instead of next to an empty "새 문서" tab: the active tab
-     * first, then any other loaded one (the caller selects it). Before its Studio has reported (cold start), the active tab that started
-     * blank and had no recovery draft is still blank: nothing reopens documents at startup. Once reported, Studio's own judgement (no
-     * edits, no file, no password) decides. One delivery per editor.
-     */
-    private EditorSession blankForIncoming(){
-        EditorSession active=activeEditor();
-        if(takesIncoming(active,true))return active;
-        for(String id:workspace.tabIds()){EditorSession editor=editors.get(id);if(editor!=null&&editor!=active&&takesIncoming(editor,false))return editor;}
-        return null;
-    }
-    private boolean takesIncoming(EditorSession editor,boolean blankUntilReported){
-        if(editor==null||!isLive(editor)||!editor.startedBlank||editor.incomingClaimed||editor.initialOpenPending||startupRecoveryIds.contains(editor.tabId))return false;
-        return editor.stateReported?editor.blankDocument:blankUntilReported;
+            if(owner==null)throw new IOException("전달받은 문서를 열지 못했어요.");
+            if(closingEditor==owner){toast("문서를 닫는 중이라 전달받은 파일을 열지 않았어요.");return;}
+            owner.handleIncoming(intent);
+        }catch(Exception|OutOfMemoryError error){toast(error.getMessage()==null?"전달받은 문서를 열지 못했어요.":error.getMessage());}
     }
     @Override protected void onNewIntent(Intent intent){super.onNewIntent(intent);setIntent(intent);if(!legacyTests)incoming(intent);}
     @Override public void onConfigurationChanged(Configuration config){
         super.onConfigurationChanged(config);for(EditorSession editor:editors.values())if(editor.web!=null){editor.web.getSettings().setTextZoom(Math.round(config.fontScale*100));editor.web.setBackgroundColor(surface());}
         if(root!=null)root.setBackgroundColor(surface());barAppearance();
     }
-    @Override protected void onResume(){super.onResume();activityResumed=true;for(EditorSession editor:editors.values()){if(editor.visible&&editor.web!=null)editor.web.onResume();editor.event("resume",Boolean.TRUE);}}
+    @Override protected void onResume(){super.onResume();activityResumed=true;for(EditorSession editor:editors.values()){if(editor.visible&&editor.web!=null)editor.web.onResume();editor.event("resume",Boolean.TRUE);}offerWaitingRecoveryOnResume();}
     @Override protected void onPause(){activityResumed=false;for(EditorSession editor:editors.values()){editor.event("pause",Boolean.TRUE);editor.pauseWebUnlessPrinting();}super.onPause();}
-    @Override public boolean dispatchKeyEvent(KeyEvent event){EditorSession active=activeEditor();boolean editing=active!=null&&active.web!=null&&active.visible;if(editing&&event.getKeyCode()!=KeyEvent.KEYCODE_BACK&&!active.web.hasFocus())active.web.requestFocus();
+    @Override public boolean dispatchKeyEvent(KeyEvent event){EditorSession active=closingEditor!=null?closingEditor:activeEditor();boolean editing=active!=null&&active.web!=null&&active.visible;if(editing&&event.getKeyCode()!=KeyEvent.KEYCODE_BACK&&!active.web.hasFocus())active.web.requestFocus();
         boolean handled=super.dispatchKeyEvent(event);
         // An arrow key the page did not use (caret already at an edge, IME composing) would otherwise let Android move focus out of the
         // editor to another view. Documents keep the arrows: the page decides, and an unused arrow is dropped rather than moving focus.
@@ -480,11 +490,11 @@ public class MainActivity extends Activity {
     static boolean isArrowKey(int code){return code==KeyEvent.KEYCODE_DPAD_UP||code==KeyEvent.KEYCODE_DPAD_DOWN||code==KeyEvent.KEYCODE_DPAD_LEFT||code==KeyEvent.KEYCODE_DPAD_RIGHT;}
     @Override public void onBackPressed(){
         if(workspace==null||migrationPending){finish();return;}
-        EditorSession active=activeEditor();
+        EditorSession active=closingEditor!=null?closingEditor:activeEditor();
         if(legacyTests){if(active!=null&&active.web!=null&&active.started)active.web.evaluateJavascript("(function(){if(typeof window.AppBack==='function'){window.AppBack();return true;}return false;})()",value->{if(!"true".equals(value))MainActivity.super.onBackPressed();});else super.onBackPressed();return;}
-        if(active==null){try{requestClose(workspace.activeId(),null);}catch(Exception error){showCloseError(error);}return;}
+        if(active==null){finish();return;}
         final long attempt=++active.backAttempt;
-        Runnable close=()->{if(isLive(active)&&active.backAttempt==attempt){active.backAttempt++;try{requestClose(active.tabId,active);}catch(Exception error){showCloseError(error);}}};
+        Runnable close=()->{if(isLive(active)&&active.backAttempt==attempt){active.backAttempt++;try{requestClose(active,null);}catch(Exception error){showCloseError(error);}}};
         closeHandler.postDelayed(close,2500);
         try{active.web.evaluateJavascript("(function(){try{if(document.querySelector('dialog[open], .modal-overlay, .context-menu, #menu-bar .menu-item.open, .tb-split.open')&&typeof window.AppBack==='function'){window.AppBack();return true;}}catch(error){}return false;})()",value->{if(!isLive(active)||active.backAttempt!=attempt)return;if("true".equals(value))active.backAttempt++;else close.run();});}
         catch(RuntimeException unavailable){close.run();}
@@ -492,20 +502,15 @@ public class MainActivity extends Activity {
     private void showCloseError(Exception error){android.widget.Toast.makeText(this,error.getMessage()==null?CLOSE_BUSY:error.getMessage(),android.widget.Toast.LENGTH_LONG).show();}
     @Override protected void onDestroy(){
         activityDestroyed=true;closeHandler.removeCallbacksAndMessages(null);
-        for(AlertDialog dialog:new ArrayList<>(unloadedCloseDialogs.values()))dialog.cancel();unloadedCloseDialogs.clear();
-        for(String owner:unloadedOwners.values())requests.removeSession(owner);unloadedOwners.clear();
+        if(waitingRecoveryDialog!=null)waitingRecoveryDialog.cancel();
         for(EditorSession editor:editors.values())editor.dispose();editors.clear();workspaceIo.shutdown();super.onDestroy();
     }
 
-    /** RAM-only per-document state. Selecting a tab never navigates or recreates this runtime. */
+    /** Each visible pane owns its WebView and its handles. */
     private final class EditorSession {
     final String tabId,sessionId=UUID.randomUUID().toString();
-    String initialAction,initialRecentId,sessionStartupWarning; boolean visible,initialOpenPending,loaded,hostReady;
-    /** Created without an open/recent action; stateReported/blankDocument mirror Studio's last ready report (workspaceUpdate). */
-    final boolean startedBlank; boolean stateReported,blankDocument;
-    /** A delivered document was handed to this editor while it was blank; later deliveries get their own tab. */
-    volatile boolean incomingClaimed;
-    private volatile boolean hasOpenedContent;
+    String sessionStartupWarning; boolean visible,loaded,hostReady;
+    private String replacementRecoveryId;
     private long backAttempt,closeProbe;
     private String pendingCloseToken;
     private boolean closeFallbackRequired;
@@ -520,8 +525,9 @@ public class MainActivity extends Activity {
     private final class SelectedFile {Uri uri;String name,format,mime,sha;long size;List<String> candidates=Collections.emptyList();}
     /** Temporary SAF selections are opaque and read-only; no content URI crosses the bridge. */
     private final NativeHandleRegistry<SelectedFile> selectedFiles=new NativeHandleRegistry<>("saf:");
-    /** Files other apps asked us to open (VIEW/EDIT/SEND). They wait here until the page is ready; only the newest few are kept. */
-    private final List<JSONObject> pendingOpens=Collections.synchronizedList(new ArrayList<>());
+    /** Editor IO thread owns the pending selection and keeps the newest delivery. */
+    private JSONObject pendingOpen;
+    private int skippedOpenRequests;
     private final Map<String,byte[]> blobs=new ConcurrentHashMap<>();
     private final Map<String,Long> blobTimes=new ConcurrentHashMap<>();
     /** A reply the page gave up waiting for (its timeout) would otherwise leave its buffer reserved forever. */
@@ -550,8 +556,8 @@ public class MainActivity extends Activity {
     private DraftStore drafts;
     private final class Upload extends NativeSessions.Session {final long started=System.currentTimeMillis();String target,sha;boolean replace,backup,overwrite;boolean studio;int seq,length,width,height;Map<String,String> info;ByteArrayOutputStream out=new ByteArrayOutputStream();}
 
-    EditorSession(String tabId,String initialAction)throws IOException {
-        this.tabId=tabId;this.initialAction=initialAction;this.initialOpenPending="open".equals(initialAction);this.startedBlank="blank".equals(initialAction);
+    EditorSession(String tabId)throws IOException {
+        this.tabId=tabId;
         termux=new TermuxFolders(MainActivity.this);fonts=services.fonts();store=services.files();roots=workspaceRoots;
         try{
         try{drafts=legacyTests?services.legacyDraftStore():services.draftStoreFor(tabId);}catch(IOException preserved){drafts=null;sessionStartupWarning="이 문서의 복구 저장소를 열지 못했어요. 편집과 파일 저장은 계속할 수 있어요. 기존 복구 자료는 보존했어요.";}
@@ -631,7 +637,7 @@ public class MainActivity extends Activity {
                     try{scanner.execute(()->{try{reply(id,scan(mine),null);}catch(OutOfMemoryError e){reply(id,null,"메모리가 부족해 검색을 마치지 못했어요.");}catch(Throwable e){reply(id,null,e.getMessage()==null?"문서를 찾지 못했어요.":e.getMessage());}});}catch(RejectedExecutionException closing){reply(id,null,"앱을 닫는 중이에요.");}
                     return;
                 }
-                if(op.equals("exit")){runOnUiThread(()->{if(isLive(EditorSession.this)){if(legacyTests){reply(id,true,null);finish();return;}try{requestClose(tabId,EditorSession.this);reply(id,true,null);}catch(Exception error){reply(id,null,error.getMessage()==null?CLOSE_BUSY:error.getMessage());}}});return;}
+                if(op.equals("exit")){runOnUiThread(()->{if(isLive(EditorSession.this)){if(legacyTests){reply(id,true,null);finish();return;}try{requestClose(EditorSession.this,null);reply(id,true,null);}catch(Exception error){reply(id,null,error.getMessage()==null?CLOSE_BUSY:error.getMessage());}}});return;}
                 if(op.equals("connectFolder")){runOnUiThread(()->{
                     if(folderPickerRequest!=-1){reply(id,null,"폴더 선택을 마쳐 주세요.");return;}
                     try{Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION|Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);intent.putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI,android.provider.DocumentsContract.buildDocumentUri(TermuxFolders.AUTHORITY,"/data/data/com.termux/files/home"));folderPickerRequest=id;launchPicker(EditorSession.this,intent,301);}catch(Exception e){folderPickerRequest=-1;reply(id,null,"폴더 선택 화면을 열지 못했어요. Termux 설치를 확인해 주세요.");}
@@ -669,7 +675,6 @@ public class MainActivity extends Activity {
     }
     private File document(String id)throws IOException {if(termux.find(id)!=null)throw new IOException("연결 폴더 원본은 유지해요. 다른 이름으로 저장해 주세요.");if(!Environment.isExternalStorageManager())throw new IOException("문서에 접근하려면 파일 접근을 허용해 주세요.");File f=documents.get(id);if(f==null)throw new IOException("문서 목록을 새로고침한 뒤 다시 선택해 주세요.");return store.resolve(f.getPath());}
     private Object operation(String op,JSONObject a)throws Exception {
-        if(op.equals("read")||op.equals("readDraft")||op.equals("readHistory")||op.equals("beginSave"))hasOpenedContent=true;
         switch(op){
             case "newDocument": {String format=a.optString("format","hwp");if(!format.matches("hwp|hwpx|hml"))throw new IOException("지원하지 않는 문서 형식이에요.");String id=newDocuments.create(format);return obj("id",id);}
             case "fontList":if(fonts==null)throw new IOException("글꼴 저장소를 사용할 수 없어요.");return new JSONObject(fonts.snapshot());
@@ -710,7 +715,16 @@ public class MainActivity extends Activity {
             case "recentOpen":return recentOpen(a);
             case "recentRemove": {String id=a.getString("id");if(!HostState.validRecentId(id))throw new IOException("최근 문서 ID가 올바르지 않아요.");PrivateStateStore shared=state();synchronized(shared){shared.delete(RECENT,id);releaseDroppedRecents(shared);}return true;}
             case "recentClear": {PrivateStateStore shared=state();synchronized(shared){shared.clear(RECENT);releaseDroppedRecents(shared);}return true;}
-            case "takeOpenRequests": {JSONArray out=new JSONArray();synchronized(pendingOpens){for(JSONObject meta:pendingOpens)out.put(meta);pendingOpens.clear();}return out;}
+            case "takeOpenRequests": {
+                JSONObject out=obj("file",pendingOpen==null?JSONObject.NULL:pendingOpen,"skipped",skippedOpenRequests);
+                int skipped=skippedOpenRequests;
+                if(skipped>0)runOnUiThread(()->{if(isLive(this))toast("함께 전달받은 문서 "+skipped+"개는 열지 않았어요.");});
+                pendingOpen=null;skippedOpenRequests=0;return out;
+            }
+            case "discardOpenSelection":
+                selectedFiles.remove(a.getString("id"));
+                runOnUiThread(()->{if(isLive(this))toast("지금 문서를 그대로 두고 열지 않았어요.");});
+                return true;
             case "beginClipboardImage": {
                 if(sessions.upload!=null&&System.currentTimeMillis()-sessions.upload.started<120000)throw new IOException("저장 중이에요. 잠시 기다려 주세요.");
                 Upload u=new Upload();u.kind="clipimage";u.token=UUID.randomUUID().toString();u.length=a.getInt("length");
@@ -1178,13 +1192,14 @@ public class MainActivity extends Activity {
         if(uri==null){Object extra=intent.getParcelableExtra(Intent.EXTRA_STREAM);if(extra instanceof Uri)uri=(Uri)extra;}
         if(uri==null)return;
         final Uri document=uri;
-        if(!HostIntents.acceptableIncomingScheme(document.getScheme())){incomingClaimed=false;event("hostError",JSONObject.quote("이 방식으로 전달된 파일은 열 수 없어요. 파일 앱의 공유 또는 '연결 프로그램'을 사용해 주세요."));return;}
+        if(!HostIntents.acceptableIncomingScheme(document.getScheme())){event("hostError",JSONObject.quote("이 방식으로 전달된 파일은 열 수 없어요. 파일 앱의 공유 또는 '연결 프로그램'을 사용해 주세요."));return;}
         try{io.execute(()->{try{
             if(destroyed)return;
             JSONObject meta=registerSelection(document,"document",null);
-            synchronized(pendingOpens){pendingOpens.add(meta);while(pendingOpens.size()>4)pendingOpens.remove(0);}
+            if(pendingOpen!=null){selectedFiles.remove(pendingOpen.getString("id"));skippedOpenRequests++;}
+            pendingOpen=meta;
             event("openRequest",Boolean.TRUE);
-        }catch(OutOfMemoryError error){incomingClaimed=false;sessions.clear(this::releaseNewSource);event("hostError",JSONObject.quote("메모리가 부족해 파일을 열지 못했어요. 원본은 변경하지 않았어요."));}catch(Exception error){incomingClaimed=false;event("hostError",JSONObject.quote((error.getMessage()==null?"전달받은 파일을 열지 못했어요.":error.getMessage())+" (단계: 받은 파일 확인)"));}});}catch(RejectedExecutionException closing){}
+        }catch(OutOfMemoryError error){sessions.clear(this::releaseNewSource);event("hostError",JSONObject.quote("메모리가 부족해 파일을 열지 못했어요. 원본은 변경하지 않았어요."));}catch(Exception error){event("hostError",JSONObject.quote((error.getMessage()==null?"전달받은 파일을 열지 못했어요.":error.getMessage())+" (단계: 받은 파일 확인)"));}});}catch(RejectedExecutionException closing){}
     }
     private void pickerResult(int request,int result,Intent data){
         if(!isLive(this))return;
@@ -1208,7 +1223,7 @@ public class MainActivity extends Activity {
         if(destroyed)return;destroyed=true;visible=false;requests.removeSession(sessionId);scanStop.set(true);scanner.shutdownNow();
         if(printAdapter!=null){printAdapter.close();printAdapter=null;}
         for(AlertDialog dialog:new ArrayList<>(nativeDialogs))dialog.cancel();nativeDialogs.clear();
-        try{io.execute(()->{if(confirmedClose&&!legacyTests)try{services.discardTabRecovery(tabId);}catch(IOException|RuntimeException kept){/* reappears as "복구 문서" at the next start */}blobs.clear();blobTimes.clear();documents.clear();pendingOpens.clear();sessions.clear(this::releaseNewSource);closePdf();});}catch(RejectedExecutionException ignored){}
+        try{io.execute(()->{if(confirmedClose&&!legacyTests)try{services.discardTabRecovery(tabId);}catch(IOException|RuntimeException kept){/* reappears as "복구 문서" at the next start */}blobs.clear();blobTimes.clear();documents.clear();pendingOpen=null;sessions.clear(this::releaseNewSource);closePdf();});}catch(RejectedExecutionException ignored){}
         io.shutdown();
         if(web!=null){web.removeJavascriptInterface("OfflineNative");if(web.getParent() instanceof android.view.ViewGroup)((android.view.ViewGroup)web.getParent()).removeView(web);web.destroy();web=null;}
     }

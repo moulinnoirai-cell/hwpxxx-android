@@ -18,49 +18,52 @@ public class WorkspaceStateStoreTest {
     static List<String> names(File dir) { String[] n = dir.list(); List<String> l = new ArrayList<>(Arrays.asList(n == null ? new String[0] : n)); Collections.sort(l); return l; }
 
     static WorkspaceModel sample() {
-        WorkspaceModel m = new WorkspaceModel();
-        for (int i = 1; i <= 4; i++) m.createTab(u(i));
-        m.setSplit(true, id(4)); m.select(id(1), id(4)); m.moveBefore(id(4), id(1));
-        m.update(id(1), "비밀문서.hwp /sdcard/secret.hwp", true, true, true);
-        return m;
+        WorkspaceModel model = WorkspaceModel.recover(null, Arrays.asList(id(1), id(2), id(3), id(4)), true);
+        model.setActive(id(2));
+        model.update(id(2), "비밀 내용.hwp", true, true, true);
+        return model;
     }
 
     static void roundTripAndContent(File dir) throws Exception {
         File f = new File(dir, "workspace-state");
-        WorkspaceStateStore s = new WorkspaceStateStore(f);
-        eq(s.load().status, WorkspaceStateStore.Status.ABSENT, "absent first");
-        WorkspaceModel m = sample(); s.save(m);
-        eq(names(dir), Arrays.asList("workspace-state"), "no temp left after save");
-        WorkspaceStateStore.Loaded l = s.load();
-        eq(l.status, WorkspaceStateStore.Status.OK, "loads");
-        eq(l.model.tabIds(), m.tabIds(), "order restored"); eq(l.model.activeId(), m.activeId(), "active restored");
-        eq(l.model.primaryId(), m.primaryId(), "primary"); eq(l.model.secondaryId(), m.secondaryId(), "secondary"); eq(l.model.isSplit(), m.isSplit(), "split");
-        eq(l.model.recentIds(), m.recentIds(), "recent restored");
-        yes(l.model.tab(id(1)).title.isEmpty() && !l.model.tab(id(1)).dirty, "runtime metadata not persisted");
-        // privacy: nothing but ASCII layout lines + uuids
-        String t = text(f);
-        yes(!t.contains("hwp") && !t.contains("sdcard") && !t.contains("secret") && !t.contains("/") && !t.contains("비밀"), "no names/paths: " + t);
-        for (String line : t.split("\n")) yes(line.matches("HWPXXX-WORKSPACE 1|(active|primary|secondary|tab|recent) [0-9a-f-]{36}|secondary -|split [01]|sum [0-9a-f]{64}"), "only opaque line shapes: " + line);
-        yes(f.length() < WorkspaceStateStore.MAX_BYTES, "bounded size");
-        // 5-tab worst case fits (the current limit)
-        WorkspaceModel full = new WorkspaceModel(); for (int i = 1; i <= 8; i++) full.createTab(u(i)); full.setSplit(true, full.activeId());
-        eq(full.size(), WorkspaceModel.MAX_TABS, "limit is five");
-        s.save(full); yes(f.length() <= WorkspaceStateStore.MAX_BYTES, "5 tabs fit: " + f.length()); eq(s.load().model.size(), 5, "5 tabs reload");
-        // A workspace written by an older build with 6-8 tabs is loaded whole (nothing dropped); more is invalid.
-        List<String> legacy = new ArrayList<>(); for (int i = 1; i <= 8; i++) legacy.add(id(i));
-        Files.write(f.toPath(), WorkspaceStateStore.encode(new WorkspaceModel.State(legacy, id(1), id(1), null, false, null)));
-        WorkspaceStateStore.Loaded old = s.load();
-        yes(old.status == WorkspaceStateStore.Status.OK && old.model.size() == 8 && old.model.isOverLimit(), "legacy 8-tab workspace restored whole");
-        s.save(full); // later checks continue with the current-limit workspace
-        // ids stable across a process restart: new store instance on same file
-        eq(new WorkspaceStateStore(f).load().model.tabIds(), full.tabIds(), "stable ids after restart");
-        // overwrite keeps working and replaces
-        s.save(m); eq(s.load().model.tabIds(), m.tabIds(), "overwrite");
-        // restored model remains fully functional and stays independent of the file
-        WorkspaceModel r = s.load().model; r.removeConfirmed(id(2)); eq(s.load().model.size(), 4, "mutating a loaded model does not touch the file");
-        // empty model clears
-        s.save(new WorkspaceModel()); yes(!f.exists(), "empty workspace removes state file"); eq(s.load().status, WorkspaceStateStore.Status.ABSENT, "absent after clear");
-        yes(s.clear(), "clear when absent");
+        WorkspaceStateStore store = new WorkspaceStateStore(f);
+        eq(store.load().status, WorkspaceStateStore.Status.ABSENT, "initially absent");
+        WorkspaceModel model = sample();
+        store.save(model);
+        WorkspaceStateStore.Loaded loaded = store.load();
+        eq(loaded.status, WorkspaceStateStore.Status.OK, "v2 read");
+        eq(loaded.state.tabIds, model.exportState().tabIds, "opaque layout and waiting order");
+        eq(loaded.state.activeId, model.activeId(), "active restored");
+        eq(loaded.state.primaryId, model.primaryId(), "primary restored");
+        eq(loaded.state.secondaryId, model.secondaryId(), "secondary restored");
+        yes(loaded.state.split && loaded.state.recentIds.isEmpty(), "split with no history");
+        yes(!text(f).contains("비밀") && !text(f).contains(".hwp") && !text(f).contains("dirty"), "runtime metadata never persisted");
+        WorkspaceModel restored = WorkspaceModel.recover(loaded.state, loaded.state.tabIds, true);
+        eq(restored.pendingIds(), model.pendingIds(), "waiting list reloads");
+        restored.removePending(id(3));
+        eq(store.load().state.tabIds.size(), 4, "loading and mutating do not rewrite the file");
+
+        List<String> eight = new ArrayList<>();
+        for (int i = 1; i <= 8; i++) eight.add(id(i));
+        WorkspaceModel.State legacy = new WorkspaceModel.State(eight, id(7), id(1), id(7), true, Arrays.asList(id(7), id(2)));
+        byte[] oldBytes = WorkspaceStateStore.encodeLegacy(legacy);
+        Files.write(f.toPath(), oldBytes);
+        loaded = store.load();
+        eq(loaded.status, WorkspaceStateStore.Status.OK, "legacy v1 with eight owners loads");
+        eq(loaded.state.tabIds, eight, "all legacy ids preserved on read");
+        yes(Arrays.equals(read(f), oldBytes), "load never rewrites legacy file");
+        WorkspaceModel migrated = WorkspaceModel.recover(loaded.state, eight, true);
+        eq(migrated.visibleIds(), Arrays.asList(id(1), id(7)), "legacy panes and active migrate");
+        eq(migrated.pendingIds(), Arrays.asList(id(2), id(3), id(4), id(5), id(6), id(8)), "all remaining owners wait");
+        store.save(migrated);
+        eq(store.load().state.tabIds.size(), 8, "all owners still present after saving migration");
+        List<String> many = new ArrayList<>(eight);
+        for (int i = 9; i <= 100; i++) many.add(id(i));
+        WorkspaceModel extras = WorkspaceModel.recover(store.load().state, many, true);
+        store.save(extras);
+        eq(store.load().state.tabIds.size(), 100, "v2 can keep recovery discovered outside the old layout");
+        store.save(new WorkspaceModel());
+        eq(store.load().status, WorkspaceStateStore.Status.ABSENT, "empty state clears");
     }
 
     static void invalidFiles(File dir) throws Exception {
@@ -73,33 +76,33 @@ public class WorkspaceStateStoreTest {
         bad.add(good.substring(0, good.length() - 1));            // missing final newline
         bad.add(good.replace("split 1", "split 0"));              // tampered => checksum
         bad.add(good.replace("tab " + id(2), "tab " + id(2).toUpperCase()));
-        bad.add(good.replace("HWPXXX-WORKSPACE 1", "HWPXXX-WORKSPACE 2"));
+        bad.add(good.replace("HWPXXX-WORKSPACE 2", "HWPXXX-WORKSPACE 3"));
         bad.add("garbage\n");
         bad.add(good + "tab " + id(5) + "\n");                    // data after checksum
-        bad.add("HWPXXX-WORKSPACE 1\n".repeat(200));              // oversize
+        bad.add("x".repeat(WorkspaceStateStore.MAX_BYTES + 1));              // oversize
         bad.add(good.replace("\n", "\r\n"));
         bad.add(good + "\u0000");
         for (int i = 0; i < bad.size(); i++) {
             write(f, bad.get(i));
             WorkspaceStateStore.Loaded l = s.load();
-            eq(l.status, WorkspaceStateStore.Status.INVALID, "invalid file #" + i + " rejected"); yes(l.model == null, "no model for invalid #" + i);
+            eq(l.status, WorkspaceStateStore.Status.INVALID, "invalid file #" + i + " rejected"); yes(l.state == null, "no model for invalid #" + i);
             yes(l.reason != null && !l.reason.contains(id(1)), "reason carries no data");
             eq(text(f), bad.get(i), "load never rewrites or deletes #" + i);
         }
         // semantically invalid but checksum-correct content (a buggy writer): hand-craft through encode()
         List<WorkspaceModel.State> semantic = new ArrayList<>();
         List<String> t3 = Arrays.asList(id(1), id(2), id(3));
-        semantic.add(new WorkspaceModel.State(t3, id(9), id(1), null, false, null));
-        semantic.add(new WorkspaceModel.State(t3, id(1), id(1), id(1), true, null));
-        semantic.add(new WorkspaceModel.State(Arrays.asList(id(1), id(1)), id(1), id(1), null, false, null));
-        semantic.add(new WorkspaceModel.State(t3, id(3), id(1), id(2), true, null));
-        semantic.add(new WorkspaceModel.State(new ArrayList<String>(), id(1), id(1), null, false, null));
+        semantic.add(new WorkspaceModel.State(t3, id(9), id(1), null, false, Collections.emptyList()));
+        semantic.add(new WorkspaceModel.State(t3, id(1), id(1), id(1), true, Collections.emptyList()));
+        semantic.add(new WorkspaceModel.State(Arrays.asList(id(1), id(1)), id(1), id(1), null, false, Collections.emptyList()));
+        semantic.add(new WorkspaceModel.State(t3, id(3), id(1), id(2), true, Collections.emptyList()));
+        semantic.add(new WorkspaceModel.State(new ArrayList<String>(), id(1), id(1), null, false, Collections.emptyList()));
         for (int i = 0; i < semantic.size(); i++) {
             Files.write(f.toPath(), WorkspaceStateStore.encode(semantic.get(i)));
             eq(s.load().status, WorkspaceStateStore.Status.INVALID, "semantic invalid #" + i);
         }
         List<String> nineTabs = new ArrayList<>(); for (int i = 1; i <= 9; i++) nineTabs.add(id(i));
-        Files.write(f.toPath(), WorkspaceStateStore.encode(new WorkspaceModel.State(nineTabs, id(1), id(1), null, false, null)));
+        Files.write(f.toPath(), WorkspaceStateStore.encodeLegacy(new WorkspaceModel.State(nineTabs, id(1), id(1), null, false, Collections.emptyList())));
         eq(s.load().status, WorkspaceStateStore.Status.INVALID, "9 tabs invalid");
         // a directory in place of the file is reported, not crashed on or removed
         File d2 = new File(dir, "asdir"); yes(d2.mkdir(), "mkdir");
@@ -131,13 +134,13 @@ public class WorkspaceStateStoreTest {
             if (fail[0]) throw new IOException("injected");
             Files.move(from, to, StandardCopyOption.ATOMIC_MOVE);
         });
-        WorkspaceModel next = new WorkspaceModel(); next.createTab(u(7));
+        WorkspaceModel next = new WorkspaceModel(); next.createFirst(u(7));
         try { s.save(next); throw new AssertionError("failure not surfaced"); } catch (IOException expected) { checks++; }
         eq(calls[0], 1, "mover used once");
         yes(Arrays.equals(read(f), before), "old state intact after failed commit");
         eq(names(dir), Arrays.asList("workspace-state"), "temp removed after failed commit");
-        eq(s.load().model.tabIds(), old.tabIds(), "old workspace still loads");
-        fail[0] = false; s.save(next); eq(s.load().model.tabIds(), next.tabIds(), "retry commits"); eq(names(dir), Arrays.asList("workspace-state"), "clean after retry");
+        eq(s.load().state.tabIds, old.exportState().tabIds, "old workspace still loads");
+        fail[0] = false; s.save(next); eq(s.load().state.tabIds, next.exportState().tabIds, "retry commits"); eq(names(dir), Arrays.asList("workspace-state"), "clean after retry");
         // failure on first ever save leaves no file at all
         File g = new File(dir, "fresh");
         WorkspaceStateStore s2 = new WorkspaceStateStore(g, (a, b) -> { throw new IOException("injected"); });
@@ -145,8 +148,8 @@ public class WorkspaceStateStoreTest {
         yes(!g.exists() && !new File(dir, "fresh.tmp").exists(), "no partial state file");
         // a crash after temp write but before commit leaves a stale temp: it is ignored by load and replaced by next save
         write(new File(dir, "workspace-state.tmp"), "half written");
-        eq(new WorkspaceStateStore(f).load().model.tabIds(), next.tabIds(), "stale temp ignored");
-        new WorkspaceStateStore(f).save(old); eq(new WorkspaceStateStore(f).load().model.tabIds(), old.tabIds(), "stale temp replaced");
+        eq(new WorkspaceStateStore(f).load().state.tabIds, next.exportState().tabIds, "stale temp ignored");
+        new WorkspaceStateStore(f).save(old); eq(new WorkspaceStateStore(f).load().state.tabIds, old.exportState().tabIds, "stale temp replaced");
         yes(!new File(dir, "workspace-state.tmp").exists(), "stale temp gone after save");
         // seam is used for quarantine too and a failing quarantine leaves the file alone
         write(f, "bad\n");
@@ -166,7 +169,7 @@ public class WorkspaceStateStoreTest {
         File f = new File(dir, "workspace-state");
         final WorkspaceStateStore s = new WorkspaceStateStore(f);
         final WorkspaceModel a = sample();
-        final WorkspaceModel b = new WorkspaceModel(); b.createTab(u(5)); b.createTab(u(6));
+        final WorkspaceModel b = new WorkspaceModel(); b.createFirst(u(5)); b.splitWithNewDocument(u(6), id(5));
         final Throwable[] error = {null};
         Thread[] ts = new Thread[4];
         for (int i = 0; i < ts.length; i++) {

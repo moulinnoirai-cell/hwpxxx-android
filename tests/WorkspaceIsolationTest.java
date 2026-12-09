@@ -137,10 +137,11 @@ public class WorkspaceIsolationTest {
         yes(Arrays.equals(s.draftStoreFor(A).read(key),hwp)&&Arrays.equals(s.draftStoreFor(B).read(key),other),"same key in two tabs stays separate");
         s.draftStoreFor(A).delete(key);rejected(()->s.draftStoreFor(A).info(key),"A's draft deleted");
         yes(Arrays.equals(s.draftStoreFor(B).read(key),other),"discarding in A never deletes B's draft");
-        // Per-store trim (8 drafts) in A must not evict B's draft.
-        for(int i=0;i<12;i++)s.draftStoreFor(A).write(DraftStore.key("doc-"+i),info("d"+i+".hwp","hwp"),hwp);
-        yes(s.draftStoreFor(A).list().size()==DraftStore.MAX_DRAFTS,"A bounded by its own quota");
-        yes(s.draftStoreFor(B).list().size()==1&&Arrays.equals(s.draftStoreFor(B).read(key),other),"A's trim does not evict B's active draft");
+        for(int i=0;i<DraftStore.MAX_DRAFTS;i++)s.draftStoreFor(A).write(DraftStore.key("doc-"+i),info("d"+i+".hwp","hwp"),hwp);
+        rejected(()->s.draftStoreFor(A).write(DraftStore.key("overflow"),info("overflow.hwp","hwp"),hwp),"A cannot exceed its own quota");
+        yes(s.draftStoreFor(A).list().size()==DraftStore.MAX_DRAFTS&&Arrays.equals(s.draftStoreFor(A).read(DraftStore.key("doc-0")),hwp),"A's quota preserves prior drafts");
+        yes(s.draftStoreFor(B).list().size()==1&&Arrays.equals(s.draftStoreFor(B).read(key),other),"A's quota cannot evict B's active draft");
+        for(int i=0;i<6;i++)s.draftStoreFor(A).delete(DraftStore.key("doc-"+i));
         // A new process (new WorkspaceServices over the same files) reopens the same namespace by UUID only.
         WorkspaceServices again=services(files);yes(again.draftStoreFor(B).list().size()==1,"namespace survives restart by UUID");
         // Concurrent writes of different tabs through one WorkspaceServices stay isolated.
@@ -214,35 +215,27 @@ public class WorkspaceIsolationTest {
     // ---- workspace state file: ids/layout only; layout operations keep visible assignments -------------------
     static void stateFilePrivacyAndLayout(Path root)throws Exception {
         Path dir=Files.createDirectory(root.resolve("state-store"));File file=dir.resolve("workspace-state").toFile();
-        WorkspaceModel m=new WorkspaceModel();UUID[] id={UUID.randomUUID(),UUID.randomUUID(),UUID.randomUUID(),UUID.randomUUID()};
-        for(UUID u:id)yes(m.createTab(u),"tab created");
-        String secretTitle="기밀-급여표 비밀번호1234.hwp";
-        for(UUID u:id)m.update(u.toString(),secretTitle,true,true,true);
-        m.setSplit(true,id[0].toString());
-        String primary=m.primaryId(),secondary=m.secondaryId(),active=m.activeId();
-        yes(secondary!=null&&!secondary.equals(primary),"split has two distinct visible tabs");
-        // Reordering/closing a hidden tab changes order only, never pane assignments.
-        String hidden=null;for(String t:m.tabIds())if(!t.equals(primary)&&!t.equals(secondary)){hidden=t;break;}
-        yes(hidden!=null,"a hidden tab exists");
-        m.moveBefore(hidden,m.tabIds().get(0));
-        yes(primary.equals(m.primaryId())&&secondary.equals(m.secondaryId())&&active.equals(m.activeId()),"moveBefore keeps primary/secondary/active");
-        yes(m.removeConfirmed(hidden)&&primary.equals(m.primaryId())&&secondary.equals(m.secondaryId())&&m.size()==3,"closing a hidden tab leaves both panes");
+        List<String> owners=new ArrayList<>();for(int i=0;i<4;i++)owners.add(UUID.randomUUID().toString());
+        WorkspaceModel m=WorkspaceModel.recover(null,owners,true);
+        String primary=m.primaryId(),secondary=m.secondaryId();
+        m.setActive(secondary);
+        for(String id:m.visibleIds())m.update(id,"기밀-급여표 비밀번호1234.hwp",true,true,true);
+        yes(m.pendingIds().equals(owners.subList(2,4)),"waiting recovery remains outside the visible panes");
         WorkspaceStateStore store=new WorkspaceStateStore(file);store.save(m);
         String text=new String(Files.readAllBytes(file.toPath()),"UTF-8");
-        for(String t:m.tabIds())yes(text.contains(t),"state keeps tab id");
+        for(String id:owners)yes(text.contains(id),"state keeps every owner id");
         yes(!text.contains("기밀")&&!text.contains("비밀번호")&&!text.contains("1234")&&!text.contains(".hwp")&&!text.contains("title")&&!text.toLowerCase().contains("password"),"state file holds no title/name/password text");
         yes(file.length()<=WorkspaceStateStore.MAX_BYTES,"state file bounded");
         WorkspaceStateStore.Loaded loaded=store.load();
-        yes(loaded.status==WorkspaceStateStore.Status.OK&&loaded.model.tabIds().equals(m.tabIds())&&primary.equals(loaded.model.primaryId())&&secondary.equals(loaded.model.secondaryId())&&loaded.model.isSplit(),"cold start restores ids, order and panes");
-        yes(loaded.model.tab(primary).title.equals("")||!loaded.model.tab(primary).title.contains("기밀"),"no title is restored from disk");
+        yes(loaded.status==WorkspaceStateStore.Status.OK&&loaded.state.tabIds.equals(owners)&&primary.equals(loaded.state.primaryId)&&secondary.equals(loaded.state.secondaryId)&&loaded.state.split,"cold start restores ids, order and panes");
+        WorkspaceModel restored=WorkspaceModel.recover(loaded.state,owners,true);
+        yes("복구 문서".equals(restored.document(primary).title)&&!restored.document(primary).encrypted,"no title or encryption flag is restored from disk");
         // A corrupt layout is quarantined (kept), never silently replaced.
         Files.write(file.toPath(),"garbage".getBytes("UTF-8"));
         yes(store.load().status==WorkspaceStateStore.Status.INVALID,"corrupt state detected");
         File kept=store.quarantineInvalid();yes(kept!=null&&kept.isFile()&&!file.exists()&&Arrays.equals(Files.readAllBytes(kept.toPath()),"garbage".getBytes("UTF-8")),"corrupt state preserved aside");
         yes(store.load().status==WorkspaceStateStore.Status.ABSENT,"next start begins empty after quarantine");
-        // The 6th tab is refused; unrelated tabs stay.
-        WorkspaceModel full=new WorkspaceModel();for(int i=0;i<WorkspaceModel.MAX_TABS;i++)full.createTab(UUID.randomUUID());
-        yes(!full.canCreateTab()&&!full.createTab(UUID.randomUUID())&&full.size()==WorkspaceModel.MAX_TABS,"five tab cap");
+        yes(!m.splitWithNewDocument(UUID.randomUUID(),primary)&&m.size()==WorkspaceModel.MAX_TABS,"split cannot create a third pane");
     }
 
     // ---- orphan recovery discovery: opaque UUIDs only, read-only, never touches records -------------------
@@ -317,8 +310,7 @@ public class WorkspaceIsolationTest {
     static void mainActivitySourceChecks(Path source)throws Exception {
         String t=new String(Files.readAllBytes(source),"UTF-8");
         yes(!t.contains("pauseTimers")&&!t.contains("resumeTimers"),"no process-global WebView timer pause");
-        // The strip disables its new/open controls from the snapshot's maxTabs: it must be the model's limit, never a literal (it was a hard-coded 8 after the limit became 5).
-        yes(t.contains("\"maxTabs\",WorkspaceModel.MAX_TABS")&&!t.contains("\"maxTabs\",8"),"workspace snapshot sends WorkspaceModel.MAX_TABS as maxTabs");
+        yes(!t.contains("workspaceNew")&&!t.contains("workspaceOpenRecent")&&!t.contains("workspaceSelect")&&!t.contains("workspaceMove"),"removed tab commands cannot create or reorder runtimes");
         yes(!t.toLowerCase().contains("<iframe")&&t.contains("frame-src 'none'")&&!t.contains("frame-src 'self'")&&!t.contains("setAllowFileAccess(true)")&&!t.contains("setBlockNetworkLoads(false)"),"CSP frame-src none and WebView lockdown unchanged");
         String editorRegion=t.substring(t.indexOf("private final class EditorSession"));
         // Late/foreign callbacks: replies and events are bound to the owning session and dropped once it is not the live one for its tab.
@@ -330,27 +322,23 @@ public class WorkspaceIsolationTest {
         String result=method(t,"protected void onActivityResult(");
         yes(result.contains("consumePicker(request)")&&result.contains("owner.sessionId.equals(route.sessionId)")&&!result.contains("activeEditor()"),"picker result routed by consumed route and session id only");
         yes(method(t,"private void launchPicker(").indexOf("commit()")<method(t,"private void launchPicker(").indexOf("startActivityForResult"),"durable counter committed before the picker launches");
-        // Hidden tabs keep their runtime: the only destroy is session disposal, the only navigation is the one initial load.
+        // A pane has exactly one initial navigation and destroys its WebView only on disposal.
         yes(count(t,"web.destroy()")==1&&method(t,"private void dispose(boolean confirmedClose)").contains("web.destroy()"),"WebView destroyed only by session disposal");
-        yes(count(t,"loadUrl(")==1&&method(t,"private void load()").contains("loadUrl("),"single initial navigation per session (select/reorder/split never reload)");
-        yes(!method(t,"private void layoutWorkspace()").contains("destroy")&&!method(t,"private void layoutWorkspace()").contains("loadUrl"),"layout hides by detaching, never destroying or reloading");
-        // Pause/resume reach every session, hidden included.
+        yes(count(t,"loadUrl(")==1&&method(t,"private void load()").contains("loadUrl("),"single initial navigation per session");
+        yes(!method(t,"private void layoutWorkspace()").contains("destroy")&&!method(t,"private void layoutWorkspace()").contains("loadUrl"),"layout keeps an existing pane attached without destroying or reloading it");
+        // Pause/resume reach both sessions.
         String pause=method(t,"protected void onPause()");
-        yes(pause.contains("for(EditorSession editor:editors.values())")&&pause.contains("event(\"pause\"")&&!pause.contains("editor.visible"),"onPause flushes recovery in every session including hidden");
+        yes(pause.contains("for(EditorSession editor:editors.values())")&&pause.contains("event(\"pause\"")&&!pause.contains("editor.visible"),"onPause flushes recovery in every session");
         // Activity.finish only for: last tab, legacy harness, startup failure/early back, or renderer-fallback with no tabs left.
         String renderer=method(t,"private void rendererGone(");
         for(int at=renderer.indexOf("finish()");at>=0;at=renderer.indexOf("finish()",at+1)){String ctx=renderer.substring(Math.max(0,at-60),at);yes(ctx.contains("legacyTests")||ctx.contains("editors.isEmpty()"),"rendererGone finish() only when legacy or no tabs remain");}
         yes(method(t,"public boolean onRenderProcessGone(").contains("rendererGone(EditorSession.this)")&&!method(t,"public boolean onRenderProcessGone(").contains("finish()"),"renderer loss handled per session");
         String removeConfirmed=method(t,"private void removeConfirmed(");
-        yes(removeConfirmed.contains("finishCloseLayout()")&&method(t,"private void finishCloseLayout()").contains("if(workspace.isEmpty()){persistWorkspace();finish();return;}"),"Activity finishes only when the MODEL is empty (lazy tabs keep it alive)");
-        // Every finish() call site is one of the audited ones.
-        for(int at=t.indexOf("finish()");at>=0;at=t.indexOf("finish()",at+1)){if(at>0&&t.charAt(at-1)=='.')continue; // obj.finish() (e.g. PdfDocument.Page) is not Activity.finish()
-            String ctx=t.substring(Math.max(0,at-110),at);
-            yes(ctx.contains("setPositiveButton(\"닫기\"")||ctx.contains("legacyTests")||ctx.contains("workspace.isEmpty()")||ctx.contains("migrationPending"),"unaudited finish() at offset "+at);}
+        yes(removeConfirmed.indexOf("if(workspace.isEmpty())")<removeConfirmed.indexOf("finish()")&&removeConfirmed.contains("editor.dispose(true)"),"consented close finishes only after the last pane is removed");
         int exitAt=t.indexOf("if(op.equals(\"exit\"))");String exit=t.substring(exitAt,t.indexOf("\n",exitAt));
-        yes(exit.contains("requestClose(tabId,EditorSession.this)")&&!exit.contains("removeConfirmed(")&&!exit.contains("dispose("),"exit only asks for a guarded close of its originating session; never removes directly");
+        yes(exit.contains("requestClose(EditorSession.this,null)")&&!exit.contains("removeConfirmed(")&&!exit.contains("dispose("),"exit only asks for a guarded close of its originating session; never removes directly");
         // Cache sweep once per Activity workspace startup, never from session/new-tab code.
-        yes(count(t,"sweepPdfCache()")==2&&!editorRegion.contains("sweepPdfCache()")&&!method(t,"private EditorSession newEditor(").contains("sweepPdfCache"),"PDF cache sweep runs once at startup only");
+        yes(count(t,"sweepPdfCache()")==2&&!editorRegion.contains("sweepPdfCache()"),"PDF cache sweep runs once at startup only");
         // Recents: grant + catalog + revoke are one transaction on the shared store.
         for(String sig:new String[]{"private Object recentAdd(","case \"recentRemove\"","case \"recentClear\""}){
             String body=sig.startsWith("case")?t.substring(t.indexOf(sig),t.indexOf("\n",t.indexOf(sig))):method(t,sig);
@@ -482,57 +470,39 @@ public class WorkspaceIsolationTest {
 
     // ---- SOURCE checks for the close/lazy/recovery-ownership fixes (text patterns, not runtime proof) ----------
     static void closeFixChecks(String t){
-        // P1-A: guarded close. Only a live-hook/Core answer or an explicit default-Cancel native confirmation closes.
-        // 2026-11-25 policy (user decision): a close the user agreed to deletes all of the tab's recovery, so a closed tab never comes back.
-        yes(count(t,"removeConfirmed(editor,true)")==3&&count(t,"removeConfirmed(target,true)")==1&&count(t,"removeConfirmed(target,false)")==0&&count(t,"removeConfirmed(origin,")==0&&count(t,"private void removeConfirmed(EditorSession editor,boolean discardRecovery)")==1&&!t.contains("removeConfirmed(EditorSession.this"),"session-level removal has exactly two callers: the consent path after the hook/Core result and the explicit native confirmation; both discard the tab's recovery");
-        String ops=method(t,"private void workspaceOperation(");
-        yes(ops.contains("closeAfterConsent(origin)")&&ops.indexOf("consumeClose(origin.sessionId,token)")<ops.indexOf("closeAfterConsent(origin)")&&ops.contains("target.equals(origin.tabId)"),"hook/Core result closes only after consuming the origin-bound token");
-        String consent=method(t,"private void closeAfterConsent(");
-        yes(consent.contains("editor.io.execute(")&&consent.contains("recoveryNames(tabId)")&&consent.contains("if(names!=null&&names.isEmpty()){removeConfirmed(editor,true);return;}")&&consent.contains("recoveryNotice(names)")&&consent.contains("setNegativeButton(\"취소\"")&&consent.contains("getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus()")&&consent.contains("if(isLive(editor))removeConfirmed(editor,true)"),"recovery left for other documents is named in a default-Cancel prompt before the close deletes it");
-        yes(ops.contains("optBoolean(\"unavailable\",false)){offerNativeClose(origin,token);break;}"),"'unavailable' only offers the prompt, never closes");
-        String req=method(t,"private void requestClose(");
-        yes(!req.contains(".dirty")&&!req.contains(".ready")&&!req.contains("hasOpenedContent"),"requestClose never uses cached dirty/ready metadata");
-        yes(!req.contains("new EditorSession")&&!req.contains("retainEditor")&&!req.contains("load()"),"closing never instantiates or loads a hidden tab");
-        yes(req.contains("requestUnloadedClose(canonical)")&&req.contains("CLOSE_BUSY")&&req.contains("hasPendingClose(target.sessionId)"),"unloaded target and busy cases handled visibly");
-        yes(req.contains("if(document.querySelector('dialog[open], .modal-overlay'))return 'dialog'")&&req.contains("core.confirmClose()")&&req.contains("AndroidWorkspaceCloseRequest(token)"),"script: dialog preflight, hook, then actual Core confirmClose");
+        String ops=method(t,"private void workspaceOperation("), close=method(t,"private void requestClose(");
+        yes(ops.indexOf("consumeClose(origin.sessionId,token)")<ops.indexOf("removeConfirmed(origin)")&&ops.contains("target.equals(origin.tabId)")&&ops.contains("token.equals(origin.pendingCloseToken)"),"only the live target's one-shot token can authorize close");
+        yes(ops.contains("else endClose(origin)")&&ops.contains("workspace.otherId(workspace.activeId())"),"cancel leaves both panes; split-off closes the other pane");
+        yes(close.contains("target.io.execute(")&&close.contains("recoveryNames(target.tabId)")&&close.contains("recoveryNotice(names)")&&close.contains("focusCancel(dialog)")&&close.contains("setNegativeButton(\"취소\""),"recovery notice checks on the owner IO thread and defaults to cancel");
+        yes(!close.contains(".dirty")&&!close.contains(".ready")&&!close.contains("new EditorSession"),"closing consults Studio without relying on cached state or opening a new editor");
+        String prompt=method(t,"private void requestStudioClose(");
+        yes(prompt.contains("if(document.querySelector('dialog[open], .modal-overlay'))return 'dialog'")&&prompt.contains("core.confirmClose()")&&prompt.contains("AndroidWorkspaceCloseRequest(token)"),"script checks existing dialogs, then asks Studio");
         String show=method(t,"private void showNativeClose(");
-        yes(show.contains("setNegativeButton(\"취소\"")&&show.contains("getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus()"),"native fallback is default-Cancel");
-        yes(show.contains("removeConfirmed(target,true)")&&!show.contains("removeConfirmed(target,false)")&&show.contains("if(isLive(target))")&&show.contains("복구 자료가 함께 지워져요"),"native fallback closes the same live instance and says that the tab's recovery goes with it");
-        yes(show.indexOf("requests.consumeClose(target.sessionId,token)")<show.indexOf("dialog.show()"),"JS token revoked before the native prompt is shown");
-        yes(show.contains("!activityResumed")&&show.contains("nativeDialogs.isEmpty()"),"native prompt waits for resumed Activity and no other dialog");
+        yes(show.contains("setNegativeButton(\"취소\"")&&show.contains("focusCancel(dialog)")&&show.contains("removeConfirmed(target)")&&show.contains("복구 자료가 지워져요"),"native fallback defaults to cancel and explains recovery deletion");
+        yes(show.indexOf("requests.consumeClose(target.sessionId,token)")<show.indexOf("dialog.show()"),"JS token revoked before fallback");
+        yes(show.contains("!activityResumed")&&show.contains("nativeDialogs.isEmpty()"),"fallback waits for resumed Activity and no other dialog");
         String offer=method(t,"private void offerNativeClose(");
-        yes(offer.contains("dialog[open], .modal-overlay")&&offer.contains("postDelayed(unresponsive,2500)")&&offer.contains("isPendingClose(target.sessionId,token)"),"fallback probes open dialogs, bounds a hung probe, honours TTL");
-        yes(t.contains("CLOSE_FALLBACK_MS=15_000"),"15 s fallback delay");
-        String un=method(t,"private void requestUnloadedClose(");
-        yes(un.contains("setNegativeButton(\"취소\"")&&un.contains("requestFocus()")&&un.contains("editors.get(tabId)==null")&&un.contains("instance.equals(unloadedOwners.get(tabId))")&&un.contains("isPendingClose(instance,token)"),"unloaded close: default-Cancel, owner/instance/TTL re-validated");
-        yes(!un.contains("drafts.")&&!un.contains("dispose(")&&!un.contains("new EditorSession")&&!un.contains("retainEditor")&&!un.contains(".delete("),"unloaded close loads nothing");
-        yes(un.contains("recoveryNotice(recoveryNames(tabId))")&&un.indexOf("workspace.removeConfirmed(tabId)")<un.indexOf("discardTabRecoveryLater(tabId)")&&un.indexOf("isPendingClose(instance,token)")<un.indexOf("discardTabRecoveryLater(tabId)"),"unloaded close names the recovery it deletes, and deletes it only after the validated confirmation");
+        yes(offer.contains("dialog[open], .modal-overlay")&&offer.contains("postDelayed(unresponsive,2500)")&&offer.contains("isPendingClose(target.sessionId,token)")&&t.contains("CLOSE_FALLBACK_MS=15_000"),"fallback probes dialogs and honours TTL");
         String back=method(t,"public void onBackPressed()");
-        yes(back.contains("requestClose(active.tabId,active)")&&back.contains("postDelayed(close,2500)")&&!back.contains("removeConfirmed(")&&!back.contains("dispose("),"Back goes through guarded close; hung evaluation retried, never removes directly");
-        // P2-C: lazy runtimes.
-        String startup=method(t,"private void completeStartup(");
-        yes(startup.contains("for(String id:workspace.visibleIds())retainEditor(new EditorSession(id,\"blank\"))")&&!startup.contains("workspace.tabIds()"),"cold start instantiates only visible tabs");
-        yes(startup.contains("if(recoveryKnown)workspace.retainOnly(startupRecoveryIds);")&&startup.indexOf("mergeRecoveryTabs(recoverableIds)")<startup.indexOf("retainOnly(")&&startup.indexOf("retainOnly(")<startup.indexOf("retainEditor("),"restored tabs without recovery are dropped before any runtime starts, and only when recovery was checked");
-        String renderer=method(t,"private void rendererGone(");
-        yes(!renderer.contains("new EditorSession")&&!renderer.contains("retainEditor")&&renderer.contains("workspace.isVisible(editor.tabId)"),"hidden renderer loss defers replacement; only visible tabs are refilled by layout");
-        String layout=method(t,"private void layoutWorkspace()");
-        yes(layout.contains("for(String id:wanted)if(!editors.containsKey(id))try{retainEditor(new EditorSession(id,\"blank\"))"),"layout creates runtimes only for visible ids");
-        yes(count(t,"new EditorSession(")==6,"runtime creation sites are exactly startup, layout, select, new tab, split, legacy harness (none in close/rendererGone): "+count(t,"new EditorSession("));
-        // P2-F: marker commit, migration and discovery run on the background executor, never on the UI thread.
+        yes(back.contains("requestClose(active,null)")&&back.contains("postDelayed(close,2500)")&&!back.contains("removeConfirmed(")&&!back.contains("dispose("),"Back goes through guarded close");
+        String startup=method(t,"private void completeStartup("), layout=method(t,"private void layoutWorkspace()");
+        yes(startup.indexOf("WorkspaceModel.recover(previous,recoverableIds,recoveryKnown)")<startup.indexOf("layoutWorkspace()")&&startup.contains("if(workspace.isEmpty())workspace.createFirst("),"recoverable owners selected before creating panes");
+        yes(layout.contains("workspace.visibleIds()")&&layout.contains("if(!editors.containsKey(id))try{retainEditor(new EditorSession(id))")&&!layout.contains("pendingIds"),"layout starts only visible runtimes");
+        String incoming=method(t,"private void incoming(Intent intent)");
+        yes(incoming.contains("EditorSession owner=activeEditor()")&&incoming.contains("owner.handleIncoming(intent)")&&!incoming.contains("new EditorSession")&&incoming.contains("deferredIncoming=intent"),"incoming replaces only the active pane and keeps the newest deferred delivery");
+        String list=method(t,"private void showWaitingRecovery()");
+        yes(list.contains("openWaitingRecovery(ids.get(selected[0]))")&&method(t,"private void openWaitingRecovery(").contains("requestClose(activeEditor(),id)")&&list.contains("confirmDiscardWaiting(ids)")&&list.contains("setNegativeButton(\"나중에\""),"pending recovery opens through guarded close and can be deferred");
+        String erase=method(t,"private void discardWaiting(");
+        yes(erase.indexOf("services.discardTabRecovery(id)")<erase.indexOf("workspace.removePending(id)")&&erase.contains("confirmed.retainAll(workspace.pendingIds())"),"waiting deletion is limited to confirmed owners and failed deletions are retained");
         String create=method(t,"public void onCreate(Bundle saved)");int exec=create.indexOf("workspaceIo.execute(()->{");
-        yes(exec>0&&create.indexOf("migrateLegacyDraftsTo(")>exec&&create.indexOf("recoverableTabIds()")>exec&&count(t,"migrateLegacyDraftsTo(")==1&&count(t,"recoverableTabIds()")==1&&count(t,"legacyDraftStore()")==1,"owner marker/migration/discovery only inside the background task");
-        yes(count(t,"drafts.delete(")==1&&count(t,"discardTabRecovery(")==2,"recovery deletion sites: explicit discardDraft, and the whole tab after a consented close (session dispose or unloaded close)");
-        // P2-D/E.
-        yes(!t.contains("event(\"foldersChanged\"")&&count(t,"broadcastEvent(\"foldersChanged\"")==3,"folder connect/disconnect broadcast to every session");
-        // P2-G: ownership of recovery deletion.
-        yes(!t.contains("ownedDraftKeys"),"no per-session ownership bookkeeping: a consented close clears the whole tab");
+        yes(exec>0&&create.indexOf("migrateLegacyDraftsTo(")>exec&&create.indexOf("recoverableTabIds()")>exec&&count(t,"migrateLegacyDraftsTo(")==1&&count(t,"recoverableTabIds()")==1&&count(t,"legacyDraftStore()")==1,"migration and discovery run on the background executor");
+        yes(count(t,"drafts.delete(")==1&&count(t,"discardTabRecovery(")==2,"only explicit draft discard, confirmed pane close and confirmed waiting discard delete recovery");
+        yes(!t.contains("event(\"foldersChanged\"")&&count(t,"broadcastEvent(\"foldersChanged\"")==3,"shared folder notifications reach both panes");
         String readDraft=t.substring(t.indexOf("case \"readDraft\""),t.indexOf("case \"discardDraft\""));
-        yes(!readDraft.contains("delete("),"previewing a draft via readDraft never deletes it");
-        yes(!t.substring(t.indexOf("case \"listDrafts\""),t.indexOf("case \"readDraft\"")).contains("delete("),"listDrafts never deletes");
+        yes(!readDraft.contains("delete(")&&!t.substring(t.indexOf("case \"listDrafts\""),t.indexOf("case \"readDraft\"")).contains("delete("),"list and preview never delete recovery");
         String dispose=method(t,"private void dispose(boolean confirmedClose)");
-        yes(dispose.contains("if(confirmedClose&&!legacyTests)try{services.discardTabRecovery(tabId);}")&&!dispose.contains("drafts.list")&&!dispose.contains("listFiles")&&!dispose.contains("deleteRecursively"),"confirmed close deletes this tab's recovery namespace only, on the session IO thread");
-        yes(method(t,"private void dispose()").contains("dispose(false)")&&method(t,"protected void onDestroy()").contains("editor.dispose()")&&method(t,"private void rendererGone(").contains("editor.dispose()")&&!method(t,"private void rendererGone(").contains("dispose(true)")&&!method(t,"protected void onDestroy()").contains("dispose(true)"),"Activity destroy and renderer loss preserve recovery");
-        yes(count(t,"dispose(true)")==0&&count(t,"dispose(discardRecovery)")==1,"only removeConfirmed's parameter can request recovery cleanup");
+        yes(dispose.contains("if(confirmedClose&&!legacyTests)try{services.discardTabRecovery(tabId);}")&&!dispose.contains("drafts.list")&&!dispose.contains("listFiles"),"confirmed close discards only the owner namespace");
+        yes(method(t,"private void dispose()").contains("dispose(false)")&&method(t,"protected void onDestroy()").contains("editor.dispose()")&&method(t,"private void rendererGone(").contains("editor.dispose()")&&count(t,"dispose(true)")==1,"renderer loss and Activity destroy preserve drafts");
     }
 
     // ---- static lint: no foreign-provider read inside the FileStore transaction lock -------------------------

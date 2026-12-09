@@ -136,7 +136,7 @@ jobs:
       - name: Emulator test harness (ANR guard parsers and decisions, no device needed)
         run: |
           node --test tests/android-anr.test.mjs tests/android-termux-fixtures.test.mjs
-          for f in tests/android-emulator.cjs tests/android-termux.cjs tests/android-suites.cjs tests/android-system.cjs tests/android-anr-parse.cjs tests/legacy-webview-driver.cjs; do node --check "$f"; done
+          for f in tests/android-emulator.cjs tests/android-termux.cjs tests/android-studio-suite.cjs tests/android-suites.cjs tests/android-system.cjs tests/android-anr-parse.cjs tests/legacy-webview-driver.cjs; do node --check "$f"; done
       - name: Install fonts for the FontStore JVM test (real TTF regular/bold + CFF OTF come from distro packages; the Korean face is the bundled Noto Sans KR)
         run: |
           for attempt in 1 2 3; do

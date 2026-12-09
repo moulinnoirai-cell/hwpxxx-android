@@ -16,32 +16,13 @@
   installWindowApi('showOpenFilePicker', unavailable);
   installWindowApi('showSaveFilePicker', unavailable);
   const MAX_BYTES = 32 * 1024 * 1024;
-  // Document-tab workspace (bridge-contract.md). Capability is SYNCHRONOUS and fixed: native's OfflineNative.workspaceEnabled() === true.
-  // A host without that method (old fakes, the legacy harness) is a single-document host: no workspace ops are ever sent.
-  // Patch 0115 routes file:new-doc / file:open / file:open-recent here whenever `enabled` is true — from the first instant, not after the
-  // handshake — and never falls back to replacing the current document, except an untouched blank one (pristineHere below), which open and
-  // open-recent replace in place. The in-place bypass is a per-command param (androidWorkspaceInPlace).
+  // Studio runs its own guarded document commands in the originating pane.
   const workspaceCapable = (() => { try { return typeof OfflineNative.workspaceEnabled === 'function' && OfflineNative.workspaceEnabled() === true; } catch { return false; } })();
-  let workspaceController = null;
-  async function workspaceAction(op, args) {
-    if (!workspace.enabled) return false;
-    try { const reply = await request(op, args); workspaceController?.apply(reply); }
-    catch (error) { announce(String(error?.message || error)); } // handled with an error: the current document is never replaced
-    return true;
-  }
-  // An untouched blank document (nothing typed, no file, no password) is not worth a tab of its own: open and open-recent decline
-  // (false) so Studio runs its own command in place and the blank tab becomes the opened document. New document still adds a tab.
-  const pristineHere = () => { try { return workspaceController?.pristine?.() === true; } catch { return false; } };
   const workspace = {
     version: 1, enabled: workspaceCapable,
-    newDocument: () => workspaceAction('workspaceNew', {open: false}),
-    openDocument: () => workspace.enabled && pristineHere() ? Promise.resolve(false) : workspaceAction('workspaceNew', {open: true}),
-    async openRecent(id) {
-      if (!workspace.enabled) return false;
-      if (!/^[A-Za-z0-9_-]{1,128}$/.test(String(id))) throw new Error('최근 문서를 확인하지 못했어요.');
-      if (pristineHere()) return false;
-      return workspaceAction('workspaceOpenRecent', {recentId: String(id)});
-    },
+    newDocument: () => false,
+    openDocument: () => false,
+    openRecent: () => false,
   };
   host.workspace = workspace;
   let sequence = 0, currentDialog = null, readyStudio = null, fontIntegration = null;
@@ -424,14 +405,9 @@
     };
     handles.set(handle, record); return handle;
   }
-  // The document picker's outcome is observable by the workspace so a new "open" tab whose picker was cancelled can say so natively.
-  const pickerWatchers = new Set();
-  const pickerOutcome = outcome => { for (const watcher of [...pickerWatchers]) { pickerWatchers.delete(watcher); try { watcher(outcome); } catch { /* observer failure must not affect opening */ } } };
   installWindowApi('showOpenFilePicker', async (options = {}) => {
-    try {
-      const accept = (options.types || []).flatMap(type => Object.entries(type.accept || {}).flatMap(([mime, extensions]) => [mime, ...extensions]));
-      const handle = await pickOpen(openFormats(accept)); pickerOutcome('picked'); return [handle];
-    } catch (error) { pickerOutcome(error?.name === 'AbortError' ? 'cancelled' : 'failed'); throw error; }
+    const accept = (options.types || []).flatMap(type => Object.entries(type.accept || {}).flatMap(([mime, extensions]) => [mime, ...extensions]));
+    return [await pickOpen(openFormats(accept))];
   });
   installWindowApi('showSaveFilePicker', async (options = {}) => {
     const types = (options.types || []).flatMap(type => Object.values(type.accept || {}).flat());
@@ -516,8 +492,8 @@
       launchQueueAdapter.setConsumer(fn); return register.call(queue, fn);
     }});
   }
-  // Files other apps open with / share to the app wait natively; the newest one opens through Studio's own file-handling path,
-  // which asks about unsaved changes first. A running document is never replaced silently.
+  const isOpeningDocument = () => document.documentElement.classList.contains('rhwp-busy');
+  // Studio's launchQueue opens the handle through open-document-bytes with its unsaved guard enabled.
   let draining = false, drainAgain = false;
   async function drainOpenRequests() {
     if (!readyStudio) return;
@@ -526,17 +502,89 @@
     try {
       do {
         drainAgain = false;
-        const metas = await request('takeOpenRequests');
-        if (!metas.length) continue;
-        // Never swap the document underneath a host dialog (save destination, errors, fonts); wait for it to close.
-        for (let attempt = 0; (typeof consumer !== 'function' || currentDialog) && attempt < 600; attempt++) await new Promise(resolve => setTimeout(resolve, 100));
-        if (metas.length > 1) announce(`전달받은 파일 ${metas.length}개 중 마지막 파일을 열어요.`);
-        await launch(metas[metas.length - 1]);
+        // Keep delivery native until startup recovery and existing dialogs settle.
+        while (typeof consumer !== 'function' || currentDialog || document.querySelector('.modal-overlay') || isOpeningDocument()
+          || (workspace.enabled && !readyStudio.android.getState().hasDocument)) {
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        const delivery = await request('takeOpenRequests');
+        const {file, skipped} = Array.isArray(delivery)
+          ? {file: delivery.at(-1), skipped: Math.max(0, delivery.length - 1)}
+          : delivery;
+        if (skipped > 0) announce(`함께 전달받은 문서 ${skipped}개는 열지 않았어요.`);
+        if (file) await launch(file, true);
       } while (drainAgain);
     } catch (error) { await showError(error); }
     finally { draining = false; }
   }
-  async function launch(meta) { if (typeof consumer !== 'function') throw new Error('편집기를 준비하고 있어요.'); consumer({files: [makeHandle({meta})]}); }
+  // The PWA consumer has no completion callback. Observe only its save prompt for cancellation feedback.
+  function watchIncomingSavePrompt(meta) {
+    if (!readyStudio?.android?.getState().dirty) return;
+    let prompt, timer, accepted = false;
+    const observer = new MutationObserver(() => {
+      if (prompt) {
+        if (prompt.isConnected) return;
+        stop();
+        if (!accepted) {
+          announce('지금 문서를 그대로 두고 열지 않았어요.');
+          void request('discardOpenSelection', {id: meta.id}).catch(() => {});
+        }
+        return;
+      }
+      prompt = [...document.querySelectorAll('.modal-overlay .dialog-title')].find(title => {
+        const name = title.firstChild?.textContent?.trim();
+        return name === '저장 확인' || name === 'Confirm save';
+      })?.closest('.modal-overlay');
+      if (prompt) clearTimeout(timer);
+    });
+    function stop() {
+      observer.disconnect();
+      clearTimeout(timer);
+      document.removeEventListener('click', recordChoice, true);
+    }
+    function recordChoice(event) {
+      if (!prompt) return;
+      const button = event.target.closest?.('button');
+      const [save, discard] = prompt.querySelectorAll('.dialog-footer button');
+      if (button && (button === save || button === discard)) accepted = true;
+    }
+    observer.observe(document.body, {childList: true, subtree: true});
+    document.addEventListener('click', recordChoice, true);
+    timer = window.setTimeout(stop, 1000);
+  }
+  async function launch(meta, waitForDispatch = false) {
+    if (typeof consumer !== 'function') throw new Error('편집기를 준비하고 있어요.');
+    const handle = makeHandle({meta});
+    const getFile = handle.getFile;
+    let dispatched, deadline;
+    const handoff = waitForDispatch ? new Promise(resolve => {
+      deadline = window.setTimeout(resolve, 60000);
+      dispatched = () => window.setTimeout(resolve, 0);
+    }) : null;
+    // Start observing after the provider read, just before Studio receives the bytes.
+    handle.getFile = async () => {
+      handle.getFile = getFile;
+      try {
+        const file = await getFile();
+        const arrayBuffer = file.arrayBuffer.bind(file);
+        file.arrayBuffer = async () => {
+          try {
+            const bytes = await arrayBuffer();
+            watchIncomingSavePrompt(meta);
+            return bytes;
+          } finally { dispatched?.(); }
+        };
+        return file;
+      } catch (error) {
+        dispatched?.();
+        throw error;
+      }
+    };
+    try {
+      consumer({files: [handle]});
+      if (handoff) await handoff;
+    } finally { if (deadline) clearTimeout(deadline); }
+  }
   async function draftRows() { return (await request('listDrafts')).filter(row => row.docId?.startsWith('studio:')); }
   async function readDraftRow(row) {
     const result = await readRecord({id: 'draft:' + row.key, key: row.key, draft: true});
@@ -776,7 +824,7 @@
   }
   async function onReady(studio) {
     if (readyStudio) return; readyStudio = studio;
-    void startWorkspace(studio); // before the font awaits below: the tab UI and this tab's first action need only the ready Studio
+    void startWorkspace(studio);
     if (typeof studio.android?.setSaveGuard === 'function') studio.android.setSaveGuard(({bytes, format, contentLoss}) => {
       if (!bytes?.length || bytes.length > MAX_BYTES) throw new Error('저장 결과의 크기를 확인하지 못했어요.');
       if (!['hwp', 'hwpx', 'hml'].includes(format)) throw new Error('저장 형식을 확인하지 못했어요.');
@@ -795,19 +843,14 @@
     document.body.append(config);
     void drainOpenRequests();
   }
-  // Capable native + failed handshake = fail closed with a notice (routing stays on; nothing replaces the current document).
   async function startWorkspace(studio) {
     if (!workspace.enabled) return;
     try {
       const module = await import('/workspace-tabs.mjs');
-      workspaceController = await module.installWorkspace({
-        request, subscribe, studio, announce, hasDialog: () => !!currentDialog,
-        onOpenPicker: callback => { pickerWatchers.add(callback); return () => pickerWatchers.delete(callback); },
-      });
+      await module.installWorkspace({request, subscribe, studio, announce, isOpeningDocument, hasDialog: () => !!currentDialog});
     } catch (error) {
-      workspaceController = null;
-      console.warn('Workspace tabs unavailable:', error?.message || error);
-      void showError(new Error('문서 탭을 시작하지 못했어요. 새 문서와 열기는 현재 문서를 바꾸지 않아요. 앱을 다시 열어 주세요.'));
+      console.warn('Workspace controls unavailable:', error?.message || error);
+      announce('화면 나누기 기능을 시작하지 못했어요.');
     }
   }
   Object.assign(host, {request, recovery, recoveryStore: recovery, history, recent, onReady, printPages, exportFile, launch});

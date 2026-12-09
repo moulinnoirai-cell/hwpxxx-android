@@ -111,38 +111,60 @@ test('fonts are shared and broadcast to the other sessions only', async () => {
   readers.forEach(r => r.cancel());
 });
 
-test('workspace mock: disabled = legacy failure; enabled = contract ops with implicit origin, token-validated close, order-only move', async () => {
-  assert.equal((await call(A, 'workspaceState')).ok, false, 'default server: no workspace => legacy single-doc fallback');
-  await ctl(`/__workspace?enable=1&tabs=${A},${B},${C}&split=1`);
+test('split and recovery close tokens act only on the target pane', async () => {
+  assert.equal((await call(A, 'workspaceState')).ok, false);
+  await ctl(`/__workspace?enable=1&panes=${A},${B}&waiting=${C}`);
   const frames = [];
-  const r = await fetch(`${base}/__events?view=${B}`); const reader = r.body.getReader();
-  (async () => { const dec = new TextDecoder(); for (;;) { const { value, done } = await reader.read(); if (done) return; for (const m of dec.decode(value).split('\n\n')) if (m.startsWith('data: ')) frames.push(JSON.parse(m.slice(6))); } })();
-  const s0 = (await call(A, 'workspaceState')).data;
-  assert.equal(s0.selfId, A); assert.equal(s0.primaryId, A); assert.ok(s0.split && s0.secondaryId); assert.deepEqual(s0.tabs.map(t => t.id), [A, B, C]);
-  assert.equal((await call(B, 'workspaceState')).data.selfId, B, 'origin is the session, JS cannot name another');
-  const moved = (await call(A, 'workspaceMove', { id: C, beforeId: A })).data;
-  assert.deepEqual(moved.tabs.map(t => t.id), [C, A, B]);
-  for (const k of ['activeId', 'primaryId', 'secondaryId', 'split']) assert.equal(moved[k], s0[k], k + ' unchanged by a reorder');
-  assert.equal((await call(A, 'workspaceMove', { id: C, beforeId: 'ghost' })).ok, false);
-  await new Promise(r => setTimeout(r, 200));
-  assert.equal(frames.filter(f => f.name === 'workspaceChanged').at(-1).data.selfId, B, 'broadcast carries the receiver\'s own selfId');
-  // close flow
-  await call(A, 'workspaceClose', { id: B });
-  await new Promise(r => setTimeout(r, 200));
-  const req = frames.find(f => f.kind === 'call' && f.fn === 'AndroidWorkspaceCloseRequest'); assert.ok(req, 'close request reaches the TARGET only');
-  const token = req.args[0];
-  await call(C, 'workspaceCloseResult', { token, allow: true });      // wrong origin
-  await call(B, 'workspaceCloseResult', { token: 'nope', allow: true }); // unknown token
-  let st = await ctl('/__workspace'); assert.deepEqual(st.rejected.map(x => x.reason), ['wrong origin', 'unknown token']); assert.equal(st.tabs.length, 3);
-  await call(B, 'workspaceCloseResult', { token, allow: false });     // cancel keeps everything
-  assert.equal((await ctl('/__workspace')).tabs.length, 3);
-  await call(A, 'workspaceClose', { id: B }); await new Promise(r => setTimeout(r, 150));
-  const token2 = frames.filter(f => f.kind === 'call').at(-1).args[0]; assert.notEqual(token2, token);
-  await call(B, 'workspaceCloseResult', { token: token2, allow: true });
-  st = await ctl('/__workspace'); assert.deepEqual(st.tabs.map(t => t.id), [C, A]); assert.deepEqual(st.problems, []);
-  assert.equal((await call(B, 'workspaceCloseResult', { token: token2, allow: true })).ok, true); // replay changes nothing
-  assert.equal((await ctl('/__workspace')).tabs.length, 2);
-  reader.cancel(); await ctl('/__workspace?disable=1');
+  const reader = (await fetch(`${base}/__events?view=${B}`)).body.getReader();
+  const readFrames = (async () => {
+    const decoder = new TextDecoder();
+    let buffer = '';
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) return;
+      buffer += decoder.decode(value, {stream: true});
+      const chunks = buffer.split('\n\n');
+      buffer = chunks.pop();
+      for (const chunk of chunks) if (chunk.startsWith('data: ')) frames.push(JSON.parse(chunk.slice(6)));
+    }
+  })();
+  const latestToken = () => frames.filter(frame => frame.kind === 'call').at(-1)?.args[0];
+  const tick = () => new Promise(resolve => setTimeout(resolve, 150));
+  try {
+    await call(B, 'workspaceUpdate', {title: 'private B', dirty: true});
+    assert.equal((await call(A, 'workspaceState')).data.title, '새 문서');
+    assert.equal((await call(B, 'workspaceState')).data.title, 'private B');
+    assert.equal((await call(C, 'workspaceState')).ok, false, 'pending owner has no active session');
+    await call(A, 'workspaceSplit', {enabled: false});
+    await tick();
+    const token = latestToken();
+    assert.ok(token);
+    await call(A, 'workspaceCloseResult', {token, allow: true});
+    await call(B, 'workspaceCloseResult', {token: 'unknown', allow: true});
+    assert.deepEqual((await ctl('/__workspace')).rejected.map(row => row.reason), ['wrong origin', 'unknown token']);
+    await call(B, 'workspaceCloseResult', {token, allow: false});
+    assert.deepEqual((await ctl('/__workspace')).visible, [A, B]);
+
+    await ctl(`/__workspace?focus=${B}`);
+    await ctl(`/__workspace?recover=${C}`);
+    await tick();
+    assert.notEqual(latestToken(), token);
+    await call(B, 'workspaceCloseResult', {token: latestToken(), allow: false});
+    assert.deepEqual((await ctl('/__workspace')).waiting, [C]);
+    await ctl(`/__workspace?recover=${C}`);
+    await tick();
+    await call(B, 'workspaceCloseResult', {token: latestToken(), allow: true});
+    const replaced = await ctl('/__workspace');
+    assert.deepEqual(replaced.visible, [A, C]);
+    assert.equal(replaced.activeId, C);
+    assert.deepEqual(replaced.waiting, []);
+    assert.equal((await call(B, 'workspaceCloseResult', {token: latestToken(), allow: true})).ok, false);
+    assert.deepEqual(replaced.problems, []);
+  } finally {
+    await reader.cancel();
+    await readFrames;
+    await ctl('/__workspace?disable=1');
+  }
 });
 
 test('legacy (tag-less) protocol is unchanged: no view field in logs, shim without SSE', async () => {
@@ -156,29 +178,37 @@ test('legacy (tag-less) protocol is unchanged: no view field in logs, shim witho
   // synchronous capability (EditorSession.Bridge.workspaceEnabled stand-in): untagged legacy = false, tagged = true ONLY when the controller was enabled before the page was served
   const cap = async (tag, enabled) => { const src = await (await fetch(base + '/__mock.js' + (tag ? `?view=${tag}` : ''))).text(); const w = {}; new Function('window', 'fetch', 'EventSource', src)(w, () => new Promise(() => {}), function () {}); return w.OfflineNative.workspaceEnabled(); };
   assert.equal(await cap(''), false); assert.equal(await cap(A), false, 'tagged but no controller');
-  await ctl(`/__workspace?enable=1&tabs=${A},${B}`);
+  await ctl(`/__workspace?enable=1&panes=${A},${B}`);
   assert.equal(await cap(''), false, 'untagged stays legacy even with a controller enabled'); assert.equal(await cap(A), true);
   await ctl('/__workspace?disable=1');
   assert.equal(await cap(A), false);
   assert.equal((await fetch(base + '/__mock.js?view=../x')).status, 400);
 });
 
-test('workspaceOpenRecent / workspaceNew(open) hand the child ONE object initialAction; cancelled open drops only a clean handle-less tab', async () => {
-  await ctl(`/__workspace?enable=1&tabs=${A}`);
-  const recentId = crypto.createHash('sha256').update('recent\0name:hwp:x.hwp').digest('hex'); // shape of the real HostState/recentList ids (64 hex)
-  assert.equal((await call(A, 'workspaceOpenRecent', { recentId: '../etc' })).ok, false);
-  assert.equal((await call(A, 'workspaceOpenRecent', { recentId: 'x'.repeat(129) })).ok, false);
-  const s1 = (await call(A, 'workspaceOpenRecent', { recentId })).data;
-  const child = s1.tabs.map(t => t.id).find(id => id !== A);
-  assert.equal(s1.primaryId, child, 'new tab is shown in the origin pane');
-  assert.deepEqual((await call(child, 'workspaceReady')).data.initialAction, { kind: 'recent', recentId });
-  assert.deepEqual((await call(child, 'workspaceReady')).data.initialAction, { kind: 'blank' }, 'once only: a reload sees blank');
-  assert.deepEqual((await call(A, 'workspaceReady')).data.initialAction, { kind: 'blank' }, 'the origin never receives the child action');
-  const s2 = (await call(A, 'workspaceNew', { open: true })).data, opener = s2.tabs.map(t => t.id).find(id => ![A, child].includes(id));
-  assert.deepEqual((await call(opener, 'workspaceReady')).data.initialAction, { kind: 'open' });
-  assert.equal((await call(child, 'workspaceInitialDone', { cancelled: true })).data.tabs.length, 3, 'a tab not created for an open action is never dropped');
-  assert.equal((await call(A, 'workspaceInitialDone', { cancelled: true })).data.tabs.length, 3, 'origin cannot drop another tab');
-  const after = (await call(opener, 'workspaceInitialDone', { cancelled: true })).data;
-  assert.deepEqual(after.tabs.map(t => t.id), [A, child], 'cancelled open drops exactly the clean opener tab');
+test('only splitting creates another pane and delivered files coalesce per owner', async () => {
+  await ctl(`/__workspace?enable=1&panes=${A}`);
+  for (const command of ['workspaceNew', 'workspaceOpenRecent', 'workspaceSelect', 'workspaceMove']) {
+    assert.equal((await call(A, command)).ok, false);
+  }
+  assert.deepEqual((await ctl('/__workspace')).visible, [A]);
+  await call(A, 'workspaceSplit', {enabled: true});
+  const opened = await ctl('/__workspace'), right = opened.secondaryId;
+  assert.equal(opened.visible.length, 2);
+  await call(right, 'workspaceSplit', {enabled: true});
+  assert.deepEqual((await ctl('/__workspace')).visible, opened.visible);
+  const bytes = fs.readFileSync(path.join(here, 'fixtures/blank.hwp'));
+  await ctl(`/__openrequest?view=${right}&name=first.hwp`, bytes);
+  await ctl(`/__openrequest?view=${right}&name=last.hwp`, bytes);
+  assert.deepEqual((await call(A, 'takeOpenRequests')).data, {file: null, skipped: 0});
+  const delivery = (await call(right, 'takeOpenRequests')).data;
+  assert.equal(delivery.skipped, 1);
+  assert.equal(delivery.file.name, 'last.hwp');
+  assert.equal((await call(A, 'read', {id: delivery.file.id})).ok, false);
+  assert.equal((await call(right, 'read', {id: delivery.file.id})).ok, true);
+  await call(right, 'discardOpenSelection', {id: delivery.file.id});
+  assert.equal((await call(right, 'read', {id: delivery.file.id})).ok, false);
+  await call(A, 'workspaceFocus');
+  await call(A, 'workspaceSplit', {enabled: false});
+  assert.equal((await ctl('/__workspace')).pendingCloseTokens, 1);
   await ctl('/__workspace?disable=1');
 });
