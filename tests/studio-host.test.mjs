@@ -730,7 +730,7 @@ test('open-with / share: a file queued natively opens through the launchQueue co
   await page.waitForFunction(() => __h.opened?.length === 1);
   assert.equal(await page.evaluate(() => __h.opened[0].name), '받은2.hwpx');
   assert.deepEqual(Buffer.from((await page.evaluate(async () => [...new Uint8Array(await (await __h.opened[0].getFile()).arrayBuffer())]))), two);
-  assert.match(await page.locator('#sb-message').innerText(), /전달받은 파일 2개/);
+  assert.match(await page.locator('#sb-message').innerText(), /함께 전달받은 문서 1개는 열지 않았어요/);
   assert.equal(await page.evaluate(() => __h.opened.length), 1, 'the older shared file must not open silently');
   // a shared file is an external (SAF-like) source: Save must ask for a destination and create a copy, never write to the source
   await page.evaluate(() => { __h.s = __h.opened[0]; });

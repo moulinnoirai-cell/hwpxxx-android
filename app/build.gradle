@@ -12,7 +12,7 @@ def passwordPath = local.getProperty('release.passwordFile')
 android {
     namespace 'kr.offline.hwp'
     compileSdk 35
-    defaultConfig { applicationId 'kr.offline.hwp'; minSdk 30; targetSdk 35; versionCode 13; versionName '0.5.0' }
+    defaultConfig { applicationId 'kr.offline.hwp'; minSdk 30; targetSdk 35; versionCode 14; versionName '0.6.0' }
     buildFeatures { buildConfig true }
     signingConfigs {
         if (storePath && passwordPath) {

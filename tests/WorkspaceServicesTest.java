@@ -78,9 +78,13 @@ public final class WorkspaceServicesTest {
             yes(Arrays.equals(document,da.read(sameKey))&&Arrays.equals(changed,db.read(sameKey)),"A/B colliding handles recover their own bytes");
             rejects(()->dc.read(sameKey),"C cannot resume A or B");
             da.delete(sameKey);yes(db.list().size()==1&&dc.list().isEmpty(),"discard in A never removes B recovery");
-            // Fill C beyond its count limit: this cannot evict active tab B's unsaved data.
-            for(int i=0;i<10;i++)dc.write(DraftStore.key("c"+i),info("C"),document);
-            yes(dc.list().size()==DraftStore.MAX_DRAFTS&&Arrays.equals(changed,db.read(sameKey)),"one tab's trimming cannot evict another active draft");
+            for(int i=0;i<DraftStore.MAX_DRAFTS;i++)dc.write(DraftStore.key("c"+i),info("C"),document);
+            String oldest=DraftStore.key("c0"),ninth=DraftStore.key("ninth");
+            datedMetadata(privateDir.resolve("recovery-tabs").resolve(c).resolve(oldest+".meta"),60_000);
+            dc.write(ninth,info("C, ninth"),changed);
+            yes(dc.list().size()==DraftStore.MAX_DRAFTS&&Arrays.equals(changed,dc.read(ninth)),"the ninth autosave succeeds at the per-pane count limit");
+            rejects(()->dc.read(oldest),"the ninth autosave evicts the oldest draft");
+            yes(Arrays.equals(changed,db.read(sameKey)),"owner trim preserves the other pane's active draft");
             WorkspaceServices restarted=services(privateDir,root,key);
             yes(Arrays.equals(changed,restarted.draftStoreFor(b).read(sameKey)),"same opaque tab ID restores recovery across process recreation");
             yes(restarted.draftStoreFor(a).list().isEmpty(),"deleted A draft stays deleted after restart");
@@ -90,6 +94,7 @@ public final class WorkspaceServicesTest {
             migrate(root,key,document);
             budget(root,key,document);
             maintenance(root,key,document);
+            legacyClosePreservesUnmigrated(root,key,document);
             discoverClosedRecovery(root,key,document);
             discardClosedTab(root,key,document);
             durableLegacyOwner(root,key,document);
@@ -109,9 +114,9 @@ public final class WorkspaceServicesTest {
         rejects(()->first.migrateLegacyDraftsTo(a),"first owner commits marker before reporting preserved legacy conflict");
         Path marker=privateDir.resolve(WorkspaceServices.LEGACY_OWNER_FILE);
         yes(Arrays.equals(a.getBytes(StandardCharsets.US_ASCII),Files.readAllBytes(marker)),"owner marker contains only exact canonical UUID");
-        WorkspaceModel reordered=new WorkspaceModel();reordered.createTab(UUID.fromString(a));reordered.createTab(UUID.fromString(b));reordered.moveBefore(b,a);
+        WorkspaceModel reordered=new WorkspaceModel();reordered.createFirst(UUID.fromString(b));reordered.splitWithNewDocument(UUID.fromString(a),b);
         WorkspaceServices cold=services(privateDir,root,key);
-        rejects(()->cold.migrateLegacyDraftsTo(reordered.tabIds().get(0)),"reordered cold start still retries conflicting recovery in original owner");
+        rejects(()->cold.migrateLegacyDraftsTo(reordered.primaryId()),"reordered cold start still retries conflicting recovery in original owner");
         yes(Arrays.equals(document,legacy.read(conflict))&&Arrays.equals(changed,cold.draftStoreFor(a).read(conflict))&&cold.draftStoreFor(b).list().isEmpty(),"reorder cannot move or overwrite conflict into another tab namespace");
         cold.draftStoreFor(a).delete(conflict);WorkspaceServices resolved=services(privateDir,root,key);resolved.migrateLegacyDraftsTo(b);
         yes(Arrays.equals(document,resolved.draftStoreFor(a).read(conflict))&&resolved.draftStoreFor(b).list().isEmpty(),"resolved legacy record always resumes into committed owner despite another requested tab");
@@ -196,8 +201,8 @@ public final class WorkspaceServicesTest {
         services.legacyDraftStore().write(currentId,info("current recovery"),document);
         services.migrateLegacyDraftsTo(owner);store.delete(currentId);
         yes(!Files.exists(privateDir.resolve("recovery").resolve(id+".meta")),"older legacy record moved safely before first owner's current draft is discarded");
-        WorkspaceModel model=new WorkspaceModel();model.createTab(UUID.fromString(owner));model.createTab(UUID.randomUUID());model.removeConfirmed(owner);
-        yes(!model.contains(owner),"confirmed close removes recovery owner from workspace layout");
+        WorkspaceModel model=new WorkspaceModel();model.createFirst(UUID.fromString(owner));model.splitWithNewDocument(UUID.randomUUID(),owner);model.removeConfirmed(owner);
+        yes(model.document(owner)==null,"confirmed close removes recovery owner from workspace layout");
         Path tabs=privateDir.resolve("recovery-tabs"),corruptDir=Files.createDirectory(tabs.resolve(corruptOwner));
         byte[] corruptMeta="not readable properties \u0000".getBytes(StandardCharsets.UTF_8),corruptBytes=new byte[]{1};
         Files.write(corruptDir.resolve(id+".meta"),corruptMeta);Files.write(corruptDir.resolve(id+".draft"),corruptBytes);
@@ -237,23 +242,61 @@ public final class WorkspaceServicesTest {
         yes(Files.exists(orphanPath)&&Arrays.equals(document,loser.read(id)),"budget refusal does not delete unknown orphan or old live record");
     }
     private static void oldMetadata(Path path)throws Exception {
+        datedMetadata(path,DraftStore.MAX_AGE_MS+60_000);
+    }
+    private static void datedMetadata(Path path,long age)throws Exception {
         Properties properties=new Properties();try(Reader reader=Files.newBufferedReader(path,StandardCharsets.UTF_8)){properties.load(reader);}
-        properties.setProperty("savedAt",String.valueOf(System.currentTimeMillis()-DraftStore.MAX_AGE_MS-60000));
+        properties.setProperty("savedAt",String.valueOf(System.currentTimeMillis()-age));
         try(Writer writer=Files.newBufferedWriter(path,StandardCharsets.UTF_8)){properties.store(writer,null);}
     }
     private static void maintenance(Path root,SecretKey key,byte[] document)throws Exception {
-        Path privateDir=Files.createDirectory(root.resolve("maintenance"));String tab=UUID.randomUUID().toString();
-        Path dir=Files.createDirectories(privateDir.resolve("recovery-tabs").resolve(tab));DraftStore draft=new DraftStore(dir.toFile());
-        String expired=DraftStore.key("expired"),corrupt=DraftStore.key("expired-corrupt"),current=DraftStore.key("current"),orphan=DraftStore.key("old-orphan");
-        draft.write(expired,info("expired"),document);draft.write(corrupt,info("corrupt"),document);draft.write(current,info("current"),document);
-        oldMetadata(dir.resolve(expired+".meta"));oldMetadata(dir.resolve(corrupt+".meta"));Files.write(dir.resolve(corrupt+".draft"),new byte[]{1});
-        Files.write(dir.resolve(orphan+".draft"),document);Files.setLastModifiedTime(dir.resolve(orphan+".draft"),java.nio.file.attribute.FileTime.fromMillis(0));
-        WorkspaceServices startup=services(privateDir,root,key);startup.migrateLegacyDraftsTo(tab);
-        yes(!Files.exists(dir.resolve(expired+".meta"))&&!Files.exists(dir.resolve(expired+".draft")),"startup releases only validated records beyond existing 30-day expiry");
-        yes(Files.exists(dir.resolve(corrupt+".meta"))&&Files.exists(dir.resolve(corrupt+".draft"))&&Files.exists(dir.resolve(orphan+".draft")),"startup preserves unreadable expired pairs and orphan bytes");
-        yes(Files.exists(dir.resolve(current+".meta")),"startup preserves current recovery");
-        oldMetadata(dir.resolve(current+".meta"));services(privateDir,root,key).migrateLegacyDraftsTo(tab);
-        yes(Files.exists(dir.resolve(current+".meta")),"recreating services does not rerun global recovery cleanup in the same process");
+        Path privateDir=Files.createDirectory(root.resolve("maintenance"));
+        String visible=UUID.randomUUID().toString(),other=UUID.randomUUID().toString(),waiting=UUID.randomUUID().toString();
+        Path dirs=privateDir.resolve("recovery-tabs");
+        WorkspaceServices startup=services(privateDir,root,key);
+        String expired=DraftStore.key("expired"),corrupt=DraftStore.key("corrupt"),current=DraftStore.key("current"),orphan=DraftStore.key("orphan");
+        for(String owner:new String[]{visible,other,waiting}){
+            startup.draftStoreFor(owner).write(expired,info("expired"),document);
+        }
+        DraftStore waitingDrafts=startup.draftStoreFor(waiting);
+        waitingDrafts.write(current,info("current"),document);waitingDrafts.write(corrupt,info("corrupt"),document);
+        for(String owner:new String[]{visible,other,waiting})oldMetadata(dirs.resolve(owner).resolve(expired+".meta"));
+        Path waitingDir=dirs.resolve(waiting),temp=waitingDir.resolve(".draft-partial.tmp"),orphanFile=waitingDir.resolve(orphan+".draft");
+        Files.write(waitingDir.resolve(corrupt+".draft"),new byte[]{1});
+        for(Path incomplete:new Path[]{temp,orphanFile}){
+            Files.write(incomplete,document);
+            Files.setLastModifiedTime(incomplete,java.nio.file.attribute.FileTime.fromMillis(0));
+        }
+        WorkspaceModel previous=new WorkspaceModel();
+        previous.createFirst(UUID.fromString(visible));previous.splitWithNewDocument(UUID.fromString(other),visible);
+        WorkspaceModel restored=WorkspaceModel.recover(previous.exportState(),startup.recoverableTabIds(),true);
+        yes(restored.pendingIds().equals(Collections.singletonList(waiting)),"startup classifies the third owner as waiting before maintenance");
+        startup.migrateLegacyDraftsTo(visible,restored.pendingIds());
+        yes(!Files.exists(dirs.resolve(visible).resolve(expired+".meta"))&&!Files.exists(dirs.resolve(other).resolve(expired+".draft")),"startup prunes expired visible drafts");
+        yes(Arrays.equals(document,waitingDrafts.read(expired)),"startup preserves expired waiting drafts");
+        yes(!Files.exists(temp)&&!Files.exists(orphanFile),"startup clears stale temporary and orphaned waiting files");
+        yes(startup.tabRecoveryNames(waiting,true).equals(Arrays.asList("current","expired"))&&!Files.exists(waitingDir.resolve(corrupt+".meta")),"waiting names preserve valid expired drafts and clean half-written pairs");
+        yes(restored.replaceConfirmed(visible,waiting)&&startup.draftStoreFor(waiting).list().size()==1&&!Files.exists(waitingDir.resolve(expired+".meta")),"the opened owner resumes ordinary expiry rules");
+        Path onlyCurrent=waitingDir.resolve(current+".meta");oldMetadata(onlyCurrent);
+        services(privateDir,root,key).migrateLegacyDraftsTo(visible);
+        yes(Files.exists(onlyCurrent),"startup maintenance runs once for the same private root");
+    }
+    private static void legacyClosePreservesUnmigrated(Path root,SecretKey key,byte[] document)throws Exception {
+        Path privateDir=Files.createDirectory(root.resolve("legacy-close"));String owner=UUID.randomUUID().toString();
+        WorkspaceServices services=services(privateDir,root,key);String recovery=DraftStore.key("conflict");
+        DraftStore legacy=services.legacyDraftStore(),pane=services.draftStoreFor(owner);
+        byte[] changed=document.clone();changed[changed.length-1]^=1;
+        legacy.write(recovery,info("unmigrated legacy"),document);pane.write(recovery,info("current pane"),changed);
+        rejects(()->services.migrateLegacyDraftsTo(owner),"legacy copy collides with the pane draft");
+        yes(services.tabRecoveryNames(owner).equals(Collections.singletonList("current pane")),"legacy leftovers do not prevent reading the pane's close notice");
+        Files.write(privateDir.resolve("recovery-tabs").resolve(owner).resolve(recovery+".meta"),new byte[]{1});
+        yes(services.tabRecoveryNames(owner).isEmpty(),"a malformed pair does not block close");
+        services.discardTabRecovery(owner);
+        yes(Arrays.equals(document,legacy.read(recovery))&&services.hasRecoverableTab(owner),"closing leaves uncopied legacy bytes discoverable");
+        services.migrateLegacyDraftsTo(owner,Collections.singletonList(owner));
+        yes(Arrays.equals(document,legacy.read(recovery)),"migration does not write into a waiting owner");
+        services.retryLegacyForOpenedTab(owner);
+        yes(Arrays.equals(document,services.draftStoreFor(owner).read(recovery)),"opening the waiting legacy owner retries its verified migration");
     }
     private static void migrate(Path root,SecretKey key,byte[] document)throws Exception {
         Path privateDir=Files.createDirectory(root.resolve("migration")),legacyDir=Files.createDirectory(privateDir.resolve("recovery"));

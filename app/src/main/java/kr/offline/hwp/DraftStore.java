@@ -63,20 +63,33 @@ final class DraftStore {
     }
     /** Valid drafts, newest first. Expired, half-written or orphaned files are removed. */
     synchronized List<Map<String,String>> list()throws IOException {
+        return list(false);
+    }
+    /** A waiting owner may keep complete expired records until its pane opens. */
+    synchronized List<Map<String,String>> list(boolean keepExpired)throws IOException {
         List<Map<String,String>> out=new ArrayList<>();File[] files=dir.listFiles();if(files==null)return out;
         long now=System.currentTimeMillis();
         for(File f:files) {
             String n=f.getName();
-            if(n.startsWith(".draft-")){if(now-f.lastModified()>60_000)f.delete();continue;}
+            if(cleanIncompleteFile(f,now)||n.startsWith(".draft-"))continue;
             String key=n.indexOf('.')>0?n.substring(0,n.indexOf('.')):"";
             if(!validKey(key)){continue;}
-            if(n.endsWith(".draft")&&!meta(key).isFile()&&now-f.lastModified()>60_000){f.delete();continue;}
             if(!n.endsWith(".meta"))continue;
             Map<String,String> info=load(key);
-            if(info==null||!bytes(key).isFile()||bytes(key).length()!=Long.parseLong(info.getOrDefault("size","-1"))||now-Long.parseLong(info.getOrDefault("savedAt","0"))>MAX_AGE_MS){delete(key);continue;}
+            if(info==null||!bytes(key).isFile()||bytes(key).length()!=Long.parseLong(info.getOrDefault("size","-1"))||(!keepExpired&&now-Long.parseLong(info.getOrDefault("savedAt","0"))>MAX_AGE_MS)){delete(key);continue;}
             out.add(info);
         }
         Collections.sort(out,(a,b)->Long.compare(Long.parseLong(b.get("savedAt")),Long.parseLong(a.get("savedAt"))));return out;
+    }
+    static boolean cleanIncompleteFile(File file,long now){
+        String name=file.getName();
+        if(now-file.lastModified()<=60_000||!file.isFile())return false;
+        if(name.startsWith(".draft-")&&name.endsWith(".tmp"))return file.delete();
+        if(name.endsWith(".draft")){
+            String key=name.substring(0,name.length()-6);
+            if(validKey(key)&&!new File(file.getParentFile(),key+".meta").isFile())return file.delete();
+        }
+        return false;
     }
     private Map<String,String> load(String key) {
         try(Reader r=new InputStreamReader(new FileInputStream(meta(key)),StandardCharsets.UTF_8)){

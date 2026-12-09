@@ -4,12 +4,12 @@
   python3 tests/studio-workspace.py --allow-old-bundle [--only name,name]      realm-isolation scenarios against the current bundle
   python3 tests/studio-workspace.py --workspace                                 additionally enables the workspace-oracle controller (needs workspace-tabs.mjs in the assets)
 
-REAL: production Studio bundle/WASM, real studio-host.js, the real workspace-tabs.mjs DOM in the real #menu-bar (Chromium, real mouse drag), strict production CSP (no bypass),
+REAL: production Studio bundle/WASM, real studio-host.js, the real workspace-tabs.mjs DOM in the real #menu-bar (Chromium), strict production CSP (no bypass),
       real keyboard/mouse, independent WASM re-open of every file.
 MOCK: OfflineNative (tests/preview-server.mjs, one session per view tag, synchronous workspaceEnabled()) and the WorkspaceModel oracle (tests/workspace-oracle.mjs).
       ?view=<id> exists only in this test shim; the Android WebView gets no query URI.
 UNPROVEN HERE (device only, reported NOT RUN, never passed): Android native two-WebView attachment, EditorSession/WebView lifecycle, picker request routing, native crypto, physical DeX.
-Without workspace-tabs.mjs in the assets only the realm scenarios may run, and only with --allow-old-bundle (they do not exercise the tab UI).
+Without workspace-tabs.mjs in the assets only the realm scenarios may run, and only with --allow-old-bundle (they do not exercise the pane controls).
 Assertions are never relaxed to get a pass.
 """
 import argparse
@@ -59,11 +59,6 @@ RESULTS['skipped'] += [
     {'name': 'physical_dex_hardware', 'reason': 'DEVICE ONLY: no Samsung DeX hardware available'},
     {'name': 'native_crypto_private_state', 'reason': 'DEVICE ONLY: AndroidKeystore encryption of history/recovery; the mock models the protocol only'},
 ]
-if not (MODULE and ARGS.workspace):
-    RESULTS['skipped'] += [{'name': n, 'reason': 'NOT RUN (needs --workspace and a wired workspace-tabs.mjs): workspace-tabs.mjs is not wired into studio-host.js/the Studio page yet (no assets announced by root)'}
-                           for n in ['new_open_and_recent_children_start_in_their_own_session_without_recursion', 'capable_native_with_failed_handshake_fails_closed_without_inplace_fallback', 'routing_follows_the_capability_before_the_slow_ready_handshake', 'legacy_page_without_workspace_controller_has_no_tab_ui', 'tabs_live_in_the_existing_menu_row_right_of_tools_and_cap_is_eight', 'mouse_drag_reorders_tabs_with_drop_indicator_and_changes_nothing_else',
-                                     'ctrl_tab_ctrl_t_and_ctrl_w_use_the_origin_realm_only', 'close_cancel_save_discard_acts_only_on_the_target_document']]
-
 pw = sync_playwright().start()
 browser = pw.chromium.launch(executable_path=os.environ.get('PLAYWRIGHT_CHROMIUM_EXECUTABLE', '/usr/bin/chromium'), args=['--no-sandbox'])
 world = World()
@@ -76,11 +71,11 @@ def scenario(function):
 
 
 def realms(h, labels, viewport=(960, 900), strict=True, extra=None, blank=True):
-    """Fresh shared volume, optional workspace oracle for exactly these tabs, then one booted realm per label."""
+    """Fresh shared volume, optional workspace oracle for these panes, then one booted realm per label. Three-realm isolation runs with synthetic independent sessions."""
     world.reset(strict, extra)
-    if ARGS.workspace:
-        world.enable_workspace(*[TABS[l] for l in labels], split=len(labels) >= 2)
-    h['realms'] = [Realm(browser, world, label, viewport, inplace_open=ARGS.workspace) for label in labels]
+    if ARGS.workspace and len(labels) <= 2:
+        world.enable_workspace(*[TABS[l] for l in labels])
+    h['realms'] = [Realm(browser, world, label, viewport) for label in labels]
     for realm in h['realms']:
         realm.boot(blank)
     return h['realms']
@@ -93,7 +88,7 @@ def relaunch(h, blank=False):
         r.assert_safe()
         r.close()
     world.ctl('/__restart')
-    h['realms'] = [Realm(browser, world, r.label, r.viewport, tag=r.tag, inplace_open=r.inplace_open).boot(blank=blank) for r in old]
+    h['realms'] = [Realm(browser, world, r.label, r.viewport, tag=r.tag).boot(blank=blank) for r in old]
     return h['realms']
 
 
@@ -353,7 +348,7 @@ def per_tab_recovery_with_same_file_name_stays_private_across_restart(h):
         r.studio_dialog().locator('.dialog-title').filter(has_text='문서 복구').wait_for(timeout=30000)
         assert r.studio_dialog().get_by_role('button', name='복구', exact=True).count() == 1, 'exactly its own draft is offered'
     # third tab, same server: never offered anything
-    c = Realm(browser, world, 'C', (960, 900), inplace_open=ARGS.workspace)
+    c = Realm(browser, world, 'C', (960, 900))
     h['realms'].append(c)
     c.boot(blank=True)
     assert c.studio_dialog().count() == 0, 'a tab without drafts was offered another tab\'s recovery'
@@ -374,378 +369,185 @@ def per_tab_recovery_with_same_file_name_stays_private_across_restart(h):
     assert_all_safe(h)
 
 
-# ---------------------------------------------------------------------------------------------------- module scenarios (real workspace-tabs.mjs; registered only with --workspace)
-# DOM hooks read from app/src/main/assets/workspace-tabs.mjs: #menu-bar > .ws-tabs > .ws-tablist[role=tablist] > .ws-tabwrap[data-tab-id] > .ws-tab/.ws-close,
-# .ws-btn[data-ws-action=new|open|split], classes is-dragging/drop-before/drop-after, drag MIME application/x-hwpxxx-workspace-tab.
-TAB_MIME = 'application/x-hwpxxx-workspace-tab'
+# ---------------------------------------------------------------------------------------------------- two-pane controls
 if MODULE and ARGS.workspace:
-    def wait_tabs(r, count):
-        r.wait(f"document.querySelectorAll('.ws-tabwrap').length === {count}", 30, f'{count} tabs rendered in the real menu row')
+    SPLIT = '[data-ws-action="split"]'
+    PANE = '#menu-bar > .ws-pane'
 
-    def tab_order(r):
-        return r.ev("[...document.querySelectorAll('.ws-tabwrap')].map(w => w.dataset.tabId)")
-
-    def oracle():
+    def layout():
         return world.ctl('/__workspace')
 
-    def center(r, tab_id):
-        box = r.page.locator(f'.ws-tabwrap[data-tab-id="{tab_id}"]').bounding_box()
-        return box['x'] + box['width'] / 2, box['y'] + box['height'] / 2, box
+    def wait_layout(predicate):
+        for _ in range(100):
+            state = layout()
+            if predicate(state):
+                return state
+            time.sleep(.1)
+        raise AssertionError(f'workspace layout did not settle: {state}')
 
-    @scenario
-    def legacy_page_without_workspace_controller_has_no_tab_ui(h):
-        """Workspace controller absent (workspaceReady unsupported): no strip, #menu-bar untouched, document works as before"""
-        world.reset()
-        r = Realm(browser, world, 'A', inplace_open=True)
-        h['realms'] = [r]
-        r.boot()
-        assert r.ev("document.querySelector('.ws-tabs') === null && !document.querySelector('style[data-workspace-tabs]')"), 'tab UI present without a workspace'
-        r.open_doc(HWPX_NAME)
-        assert_all_safe(h)
+    def save_prompt(realm):
+        dialog = realm.studio_dialog()
+        dialog.get_by_text('저장하지 않은 변경사항').wait_for(timeout=20000)
+        return dialog
 
-    @scenario
-    def tabs_live_in_the_existing_menu_row_right_of_tools_and_cap_is_eight(h):
-        """Strip is a child of #menu-bar right after the tool item, inside the bar's own rect (no new row/height); at 8 tabs the new/open buttons refuse locally and the controller refuses a 9th"""
-        ids = [TABS['A']] + [f'00000000-0000-4000-8000-0000000000{n:02d}' for n in range(1, 8)]
-        world.reset()
-        world.enable_workspace(*ids)
-        r = Realm(browser, world, 'A', inplace_open=True)
-        h['realms'] = [r]
-        r.boot()
-        wait_tabs(r, 8)
-        geometry = r.ev("""(() => { const bar = document.querySelector('#menu-bar'), strip = document.querySelector('#menu-bar > .ws-tabs'), tool = bar.querySelector(':scope > .menu-item[data-menu=tool]');
-          const b = bar.getBoundingClientRect(), s = strip.getBoundingClientRect(), t = tool.getBoundingClientRect();
-          return {parentIsBar: strip.parentNode === bar, afterTool: strip.previousElementSibling === tool, left: s.left - t.right, top: s.top - b.top, bottom: b.bottom - s.bottom, height: b.height, overflowX: document.documentElement.scrollWidth - innerWidth}; })()""")
-        assert geometry['parentIsBar'] and geometry['afterTool'] and geometry['left'] >= -0.5, geometry
-        assert geometry['top'] >= -0.5 and geometry['bottom'] >= -0.5, ('strip must stay inside the existing menu row', geometry)
-        assert geometry['overflowX'] <= 0, geometry
-        assert r.ev("document.querySelector('.ws-btn[data-ws-action=new]').getAttribute('aria-disabled')") == 'true'
-        before = len(world.ops(r.tag, 'workspaceNew'))
-        r.ev("document.querySelector('.ws-btn[data-ws-action=new]').click(), true")  # a real click on an aria-disabled button: the module itself must refuse
-        r.sleep(0.4)
-        assert len(world.ops(r.tag, 'workspaceNew')) == before, 'the strip must not even ask for a 9th tab'
-        refused = r.ev("AndroidStudioHost.request('workspaceNew', {open: false}).then(() => 'accepted', e => String(e.message || e))")
-        assert refused != 'accepted' and len(oracle()['tabs']) == 8, ('the controller accepted a 9th tab', refused)
-        assert_all_safe(h)
-
-    def bar_geometry(r):
-        return r.ev("""(() => { const bar = document.querySelector('#menu-bar'), b = bar.getBoundingClientRect(), tool = bar.querySelector(':scope > .menu-item[data-menu=tool]').getBoundingClientRect(),
-          toggle = bar.querySelector(':scope > #toolbox-basic-toggle'), strip = bar.querySelector(':scope > .ws-tabs'), s = strip && strip.getBoundingClientRect(), g = toggle && toggle.getBoundingClientRect();
-          return {height: b.height, toolRight: tool.right, toolLeft: tool.left, strip: s && {left: s.left, right: s.right, top: s.top - b.top, bottom: b.bottom - s.bottom, height: s.height}, toggleLeft: g && g.left,
-                  order: [...bar.children].map(c => c.id || c.className || c.tagName).slice(0, 40), overflowX: document.documentElement.scrollWidth - innerWidth}; })()""")
+    def menu_geometry(realm):
+        return realm.ev("""(() => {
+          const bar = document.querySelector('#menu-bar'), y = bar.getBoundingClientRect();
+          const pane = bar.querySelector('.ws-pane'), tools = bar.querySelector('[data-menu=tool]');
+          const p = pane?.getBoundingClientRect(), t = tools.getBoundingClientRect();
+          return {height: y.height, top: p?.top, bottom: p?.bottom, rowTop: y.top, rowBottom: y.bottom,
+            toolsLeft: t.left, placed: !!pane && tools.nextElementSibling === pane && pane.nextElementSibling?.id === 'toolbox-basic-toggle',
+            overflow: document.documentElement.scrollWidth - innerWidth};
+        })()""")
 
     def geometry_case(h, width):
         world.reset()
-        legacy = Realm(browser, world, 'A', (width, 900), inplace_open=True)  # no controller enabled => workspaceEnabled() false => legacy row
+        legacy = Realm(browser, world, 'A', (width, 900)).boot()
         h['realms'] = [legacy]
-        legacy.boot()
-        base = bar_geometry(legacy)
-        assert base['strip'] is None, 'legacy page must not have a strip'
+        base = menu_geometry(legacy)
+        assert legacy.page.locator(PANE).count() == 0
         legacy.assert_safe()
         legacy.close()
-        h['realms'] = []
-        world.reset()
-        world.enable_workspace(TABS['A'], TABS['B'], TABS['C'], split=True)
-        r = Realm(browser, world, 'A', (width, 900), inplace_open=True)
-        h['realms'] = [r]
-        r.boot()
-        wait_tabs(r, 3)
-        now = bar_geometry(r)
-        assert abs(now['height'] - base['height']) <= 0.5, ('menu bar height changed by the tab strip', base['height'], now['height'])
-        s = now['strip']
-        assert s and s['left'] >= now['toolRight'] - 0.5, ('strip must start at/after the Tools item', now)
-        assert now['toggleLeft'] is None or s['right'] <= now['toggleLeft'] + 0.5, ('strip must end before #toolbox-basic-toggle', now)
-        assert s['top'] >= -0.5 and s['bottom'] >= -0.5 and s['height'] <= now['height'] + 0.5, ('strip must stay inside the existing row', now)
-        assert abs(now['toolLeft'] - base['toolLeft']) <= 0.5, (base, now)
-        assert now['overflowX'] <= base['overflowX'] + 0.5, ('the strip must not add horizontal page overflow (legacy row overflow is a pre-existing property)', base['overflowX'], now['overflowX'])
-        RESULTS.setdefault('observations', {})[f'legacy_row_overflowX_px_at_{width}'] = base['overflowX']
-        assert_all_safe(h)
+        world.enable_workspace(TABS['A'])
+        pane = Realm(browser, world, 'A', (width, 900)).boot()
+        h['realms'] = [pane]
+        pane.page.locator(PANE).wait_for()
+        geometry = menu_geometry(pane)
+        assert abs(geometry['height'] - base['height']) <= .5 and geometry['placed'], (base, geometry)
+        assert geometry['top'] >= geometry['rowTop'] - .5 and geometry['bottom'] <= geometry['rowBottom'] + .5, geometry
+        assert abs(geometry['toolsLeft'] - base['toolsLeft']) <= .5 and geometry['overflow'] <= base['overflow'] + .5, (base, geometry)
+        assert pane.page.locator(PANE + ' button').count() == 1
+        assert pane.page.get_by_role('tablist').count() == 0
+        assert pane.page.locator(SPLIT).get_attribute('aria-label') == '두 문서 나란히 보기'
 
     @scenario
-    def tab_strip_keeps_the_menu_row_height_after_tools_before_toggle_at_960(h):
-        """Legacy row vs workspace row at 960px: same #menu-bar height (<=0.5px), strip after Tools and before the toggle, inside the row, no added overflow"""
+    def pane_controls_keep_the_960_menu_row(h):
         geometry_case(h, 960)
 
     @scenario
-    def tab_strip_keeps_the_menu_row_height_after_tools_before_toggle_at_640(h):
-        """Same comparison at 640px"""
+    def pane_controls_keep_the_640_menu_row(h):
         geometry_case(h, 640)
 
     @scenario
-    def mouse_drag_reorders_tabs_with_drop_indicator_and_changes_nothing_else(h):
-        """Real mouse drag of tab C before A: private MIME only, drop indicator while dragging, order broadcast to all realms, active/left/right/split and every document untouched; drop on the editor does nothing"""
-        a, b, c = realms(h, ['A', 'B', 'C'])
-        for r in (a, b, c):
-            wait_tabs(r, 3)
-        a.open_doc(HWPX_NAME)
-        b.open_doc(HWP_NAME)
-        before = oracle()
-        order0 = [TABS['A'], TABS['B'], TABS['C']]
-        assert [t['id'] for t in before['tabs']] == order0 and all(tab_order(r) == order0 for r in (a, b, c)), (before, [tab_order(r) for r in (a, b, c)])
-        a.ev("document.addEventListener('dragstart', e => { window.__dragTypes = [...e.dataTransfer.types]; })")
-        sx, sy, _ = center(a, TABS['C'])
-        _, _, abox = center(a, TABS['A'])
-        a.page.mouse.move(sx, sy)
-        a.page.mouse.down()
-        for step in range(1, 13):
-            a.page.mouse.move(sx + (abox['x'] + 4 - sx) * step / 12, sy)
-        a.wait(f"!!document.querySelector('.ws-tabwrap.drop-before[data-tab-id=\"{TABS['A']}\"]') && !!document.querySelector('.ws-tabwrap.is-dragging[data-tab-id=\"{TABS['C']}\"]')", 10, 'drop indicator before A while C is dragged')
-        a.page.mouse.up()
-        a.wait("!document.querySelector('.ws-tabwrap.drop-before, .ws-tabwrap.drop-after, .ws-tabwrap.is-dragging')", 10, 'drop indicator cleared after the drop')
-        assert a.ev('window.__dragTypes') == [TAB_MIME], ('drag payload must be the private MIME only', a.ev('window.__dragTypes'))
-        order1 = [TABS['C'], TABS['A'], TABS['B']]
-        for r in (a, b, c):
-            r.wait(f"JSON.stringify([...document.querySelectorAll('.ws-tabwrap')].map(w => w.dataset.tabId)) === {json.dumps(json.dumps(order1, separators=(',', ':')))}", 15, 'new order broadcast to every realm')
-        after = oracle()
-        assert [t['id'] for t in after['tabs']] == order1 and after['problems'] == []
-        for key in ['activeId', 'primaryId', 'secondaryId', 'split', 'visible']:
-            assert after[key] == before[key], (key, before[key], after[key])
-        moves = [o for o in world.log()['ops'] if o['op'] == 'workspaceMove']
-        assert [(o['view'], o['args']) for o in moves] == [(a.tag, {'id': TABS['C'], 'beforeId': TABS['A']})], moves
-        assert a.state()['fileName'] == HWPX_NAME and b.state()['fileName'] == HWP_NAME and not a.state()['dirty'] and not b.state()['dirty']
-        assert not [o for o in world.log()['ops'] if o['op'] in ('beginSave', 'read') and o.get('view') == c.tag], 'reordering must not touch any document'
-        # a tab dropped on the editor surface is swallowed: nothing moves, nothing is typed
-        sx, sy, _ = center(a, TABS['B'])
-        canvas = a.page.locator('#scroll-container canvas').first.bounding_box()
-        a.page.mouse.move(sx, sy)
-        a.page.mouse.down()
-        for step in range(1, 11):
-            a.page.mouse.move(sx, sy + (canvas['y'] + 150 - sy) * step / 10)
-        a.page.mouse.up()
-        a.sleep(0.5)
-        assert [t['id'] for t in oracle()['tabs']] == order1 and not a.state()['dirty'], 'dropping a tab on the editor must be a no-op'
-        assert len([o for o in world.log()['ops'] if o['op'] == 'workspaceMove']) == 1
+    def split_creates_one_right_pane_and_active_marker_follows_native_focus(h):
+        a, = realms(h, ['A'])
+        a.page.locator(SPLIT).click()
+        right = wait_layout(lambda state: state['split'])['secondaryId']
+        assert right and layout()['visible'] == [a.tag, right]
+        b = Realm(browser, world, 'B', tag=right).boot()
+        h['realms'].append(b)
+        b.page.locator(PANE + '.is-active').wait_for()
+        world.ctl('/__workspace?focus=' + a.tag)
+        a.page.locator(PANE + '.is-active').wait_for()
+        b.page.locator(PANE + '.is-active').wait_for(state='detached')
+        a.ev("AndroidStudioHost.request('workspaceSplit', {enabled: true})")
+        assert layout()['visible'] == [a.tag, right]
+        for key in ('Control+Tab', 'Control+t', 'Control+w'):
+            a.page.keyboard.press(key)
+        assert layout()['visible'] == [a.tag, right]
         assert_all_safe(h)
 
     @scenario
-    def ctrl_tab_ctrl_t_and_ctrl_w_use_the_origin_realm_only(h):
-        """Ctrl+Tab/Ctrl+Shift+Tab ask native to select the neighbouring tab, Ctrl+T asks for one new blank tab, Ctrl+W closes only its own tab; nothing fires while a dialog is open"""
+    def close_other_pane_cancels_discards_or_saves_only_that_document(h):
         a, b = realms(h, ['A', 'B'])
-        wait_tabs(a, 2)
-        wait_tabs(b, 2)
-        a.page.keyboard.press('Control+Tab')
-        a.sleep(0.6)  # the key reaches native asynchronously: read the log only after it had time to arrive (loaded CI runners)
-        sel = [o for o in world.log()['ops'] if o['op'] == 'workspaceSelect']
-        assert [(o['view'], o['args']) for o in sel] == [(a.tag, {'id': TABS['B']})], sel
-        a.page.keyboard.press('Control+Shift+Tab')
-        a.sleep(0.6)
-        sel = [o for o in world.log()['ops'] if o['op'] == 'workspaceSelect']
-        assert (sel[-1]['view'], sel[-1]['args']) == (a.tag, {'id': TABS['B']}), 'two tabs: previous is the other one'
-        a.page.keyboard.press('Control+t')
-        a.wait(f"document.querySelectorAll('.ws-tabwrap').length === 3", 15, 'new blank tab appears in the strip')
-        assert len(oracle()['tabs']) == 3 and [o['view'] for o in world.log()['ops'] if o['op'] == 'workspaceNew'] == [a.tag]
-        a.page.get_by_role('button', name='Android · 글꼴').click()  # a host dialog is open now (Ctrl+O would open a child tab by design)
-        a.host_dialog().wait_for(timeout=10000)
-        n = len([o for o in world.log()['ops'] if o['op'] in ('workspaceNew', 'workspaceClose', 'workspaceSelect')])
-        for combo in ('Control+t', 'Control+w', 'Control+Tab'):
-            a.page.keyboard.press(combo)
-        a.sleep(0.4)
-        assert len([o for o in world.log()['ops'] if o['op'] in ('workspaceNew', 'workspaceClose', 'workspaceSelect')]) == n, 'shortcuts must be inert while a dialog is open'
-        a.page.keyboard.press('Escape')
-        a.page.keyboard.press('Control+w')
-        a.sleep(0.6)
-        closes = [o for o in world.log()['ops'] if o['op'] == 'workspaceClose']
-        assert [(o['view'], o['args']) for o in closes] == [(a.tag, {'id': TABS['A']})], closes
-        assert_all_safe(h)
+        a.open_doc(HWP_NAME)
+        a.wait_state(fileName=HWP_NAME)
+        a.type_marker('KEEP-A ')
+        b.open_doc(HWPX_NAME)
+        b.wait_state(fileName=HWPX_NAME)
+        b.type_marker('DISCARD-B ')
+        original = (world.volume / HWPX).read_bytes()
+        a.page.locator(SPLIT).click()
+        save_prompt(b).get_by_role('button', name='취소').click()
+        b.wait("!document.querySelector('.modal-overlay')")
+        state = wait_layout(lambda state: not state['pendingCloseTokens'])
+        assert state['visible'] == [a.tag, b.tag] and state['activeId'] == a.tag
+        assert a.state()['dirty'] and b.state()['dirty']
+        a.page.locator(SPLIT).click()
+        save_prompt(b).get_by_role('button', name='저장 안 함').click()
+        a.wait("document.querySelector('[data-ws-action=split]').getAttribute('aria-pressed') === 'false'")
+        assert (world.volume / HWPX).read_bytes() == original and a.state()['dirty']
+        a.page.locator(SPLIT).click()
+        right = wait_layout(lambda state: state['split'])['secondaryId']
+        reopened = Realm(browser, world, 'B2', tag=right).boot()
+        h['realms'].append(reopened)
+        reopened.open_doc(HWPX_NAME)
+        reopened.wait_state(fileName=HWPX_NAME)
+        reopened.type_marker('SAVE-B ')
+        world.ctl('/__workspace?focus=' + a.tag)
+        a.page.locator(SPLIT).click()
+        save_prompt(reopened).get_by_role('button', name='저장', exact=True).click()
+        a.wait("document.querySelector('[data-ws-action=split]').getAttribute('aria-pressed') === 'false'")
+        text = inspect_file(world.volume / HWPX)['text']
+        assert 'SAVE-B' in text and 'DISCARD-B' not in text and 'KEEP-A' not in text
+        assert a.state()['dirty'] and not targets(a.tag)
 
     @scenario
-    def ctrl_tab_then_typing_reaches_the_retained_caret_without_a_document_click(h):
-        """Two visible tabs: Ctrl+Tab in A asks native to focus B; after the (simulated) native focus change typing goes to B's retained caret with NO document click, and later back to A the same way"""
+    def new_open_recent_and_delivery_replace_only_the_originating_pane(h):
         a, b = realms(h, ['A', 'B'])
-        wait_tabs(a, 2)
-        wait_tabs(b, 2)
-        a.open_doc(HWPX_NAME)
-        b.open_doc(HWP_NAME)
-        a.type_marker('A-BEFORE ')       # the only document clicks of the test
-        b.type_marker('B-BEFORE ')
-        caret_a, caret_b = a.caret_box(), b.caret_box()
-        a.page.bring_to_front()
-        a.page.keyboard.press('Control+Tab')  # module -> workspaceSelect(B); the oracle focuses the visible B
-        end = time.time() + 15
-        while time.time() < end and oracle()['activeId'] != TABS['B']:
-            a.sleep(0.1)
-        assert oracle()['activeId'] == TABS['B'], oracle()
-        b.page.bring_to_front()               # SIMULATES the native WebView attach/focus only
-        b.page.keyboard.type('B-AFTERTAB ')   # no click on the document
-        b.wait_state(dirty=True)
-        assert b.caret_box() != caret_b, 'B typing did not move B\'s retained caret'
-        assert a.caret_box() == caret_a, 'A caret moved by typing in B'
-        b.page.keyboard.press('Control+Tab')  # from B the next tab is A
-        end = time.time() + 15
-        while time.time() < end and oracle()['activeId'] != TABS['A']:
-            b.sleep(0.1)
-        assert oracle()['activeId'] == TABS['A'], oracle()
-        a.page.bring_to_front()               # SIMULATES the native focus change
-        a.page.keyboard.type('A-AFTERBACK ')  # again no click
-        for r in (a, b):
-            r.page.bring_to_front()
-            r.page.keyboard.press('Control+s')
-            r.wait_state(dirty=False)
-        ta, tb = inspect_file(world.volume / HWPX)['text'], inspect_file(world.volume / HWP)['text']
-        assert 'A-AFTERBACK' in ta and 'A-BEFORE' in ta and 'B-AFTERTAB' not in ta and 'B-BEFORE' not in ta, ta[:80]
-        assert 'B-AFTERTAB' in tb and 'B-BEFORE' in tb and 'A-AFTERBACK' not in tb and 'A-BEFORE' not in tb, tb[:80]
+        a.open_doc(HWP_NAME)
+        a.wait_state(fileName=HWP_NAME)
+        b.open_doc(HWPX_NAME)
+        b.wait_state(fileName=HWPX_NAME)
+        b.wait("AndroidStudioHost.request('recentList').then(rows => rows.some(row => row.fileName === '프로젝트 일정.hwpx'))")
+        recent = b.ev("AndroidStudioHost.request('recentList')")
+        b.type_marker('KEEP-B ')
+        b.wait("document.querySelector('.ws-dirty')?.hidden === false")
+        dispatch = lambda command, params=None: b.page.evaluate(
+            "([id, params]) => rhwpStudio.automation.execute(id, params, {allowDialog:true})",
+            [command, params])
+        for command in ('file:new-doc', 'file:open'):
+            assert dispatch(command)['ok']
+            save_prompt(b).get_by_role('button', name='취소').click()
+            b.wait_state(fileName=HWPX_NAME, dirty=True)
+        assert dispatch('file:new-doc')['ok']
+        save_prompt(b).get_by_role('button', name='저장 안 함').click()
+        b.wait_state(fileName='새 문서.hwp', dirty=False)
+        b.open_doc(TABLE_NAME)
+        b.wait_state(fileName=TABLE_NAME)
+        entry = next(row for row in recent if row['fileName'] == HWPX_NAME)
+        b.type_marker('BEFORE-RECENT ')
+        assert dispatch('file:open-recent', {'id': entry['id']})['ok']
+        save_prompt(b).get_by_role('button', name='저장 안 함').click()
+        b.wait_state(fileName=HWPX_NAME, dirty=False)
+        b.type_marker('BEFORE-DELIVERY ')
+        def deliver():
+            world.ctl('/__openrequest?view=' + b.tag + '&name=incoming.hwp', (wh.FIXTURES / '문서.hwp').read_bytes())
+        deliver()
+        save_prompt(b).get_by_role('button', name='취소').click()
+        b.wait("document.querySelector('#sb-message')?.textContent.includes('열지 않았어요')")
+        b.wait_state(fileName=HWPX_NAME, dirty=True)
+        deliver()
+        save_prompt(b).get_by_role('button', name='저장 안 함').click()
+        b.wait_state(fileName='incoming.hwp', dirty=False)
+        assert a.state()['fileName'] == HWP_NAME and layout()['visible'] == [a.tag, b.tag]
+        assert not [op for op in world.ops(b.tag) if op['op'] in ('workspaceNew', 'workspaceOpenRecent')]
         assert_all_safe(h)
 
     @scenario
-    def close_cancel_save_discard_acts_only_on_the_target_document(h):
-        """Close B from A's strip: Cancel keeps all; a token from another origin or unknown is refused; Discard removes only B; Save writes only C's own file before C goes. Other realms stay dirty and untouched"""
-        a, b, c = realms(h, ['A', 'B', 'C'])
-        for r in (a, b, c):
-            wait_tabs(r, 3)
-        files = {'A': (a, HWPX_NAME, HWPX), 'B': (b, HWP_NAME, HWP), 'C': (c, TABLE_NAME, TABLE)}
-        originals = {}
-        for key, (r, name, rel) in files.items():
-            originals[key] = (world.volume / rel).read_bytes()
-            r.open_doc(name)
-            r.type_marker(f'CLOSE-{key} ')
-        spy = "(() => { const original = window.AndroidWorkspaceCloseRequest; window.__tokens = []; window.AndroidWorkspaceCloseRequest = t => { window.__tokens.push(t); return original(t); }; })()"
-        for r in (a, b, c):
-            r.ev(spy)
-        # 1. cancel
-        a.page.locator(f'.ws-close[data-tab-id="{TABS["B"]}"]').click()
-        b.studio_dialog().get_by_text('저장하지 않은 변경사항').wait_for(timeout=15000)
-        assert a.studio_dialog().count() == 0 and c.studio_dialog().count() == 0, 'only the target document may ask'
-        token = b.ev('window.__tokens[0]')
-        # 2. a token answered by another origin / an unknown token never closes anything
-        a.ev(f"AndroidStudioHost.request('workspaceCloseResult', {{token: {json.dumps(token)}, allow: true}}).catch(() => null)")  # wrong origin: native must ignore it
-        a.ev("AndroidStudioHost.request('workspaceCloseResult', {token: 'no-such-token', allow: true}).catch(() => null)")
-        a.sleep(0.4)
-        state = oracle()
-        assert [r['reason'] for r in state['rejected']] == ['wrong origin', 'unknown token'] and len(state['tabs']) == 3, state['rejected']
-        b.studio_dialog().get_by_role('button', name='취소').click()
-        b.sleep(0.5)
-        assert len(oracle()['tabs']) == 3 and all(r.state()['dirty'] for r in (a, b, c)), 'cancel must keep every tab and every dirty flag'
-        assert [o['args']['allow'] for o in world.ops(b.tag, 'workspaceCloseResult')] == [False]
-        # 3. discard B
-        a.page.locator(f'.ws-close[data-tab-id="{TABS["B"]}"]').click()
-        b.studio_dialog().get_by_role('button', name='저장 안 함').click()
-        for r in (a, c):
-            r.wait(f"document.querySelectorAll('.ws-tabwrap').length === 2", 15, 'B disappeared from the other strips')
-        assert [t['id'] for t in oracle()['tabs']] == [TABS['A'], TABS['C']]
-        assert (world.volume / HWP).read_bytes() == originals['B'], 'discard must not write B'
-        assert a.state()['dirty'] and c.state()['dirty'] and a.state()['fileName'] == HWPX_NAME and c.state()['fileName'] == TABLE_NAME
-        assert (world.volume / HWPX).read_bytes() == originals['A'] and (world.volume / TABLE).read_bytes() == originals['C']
-        # 4. save C
-        a.page.locator(f'.ws-close[data-tab-id="{TABS["C"]}"]').click()
-        c.studio_dialog().get_by_text('저장하지 않은 변경사항').wait_for(timeout=15000)
-        c.studio_dialog().get_by_role('button', name='저장', exact=True).click()
-        a.wait(f"document.querySelectorAll('.ws-tabwrap').length === 1", 30, 'C closed after its own save')
-        assert 'CLOSE-C' in inspect_file(world.volume / TABLE)['text'] and 'CLOSE-A' not in inspect_file(world.volume / TABLE)['text']
-        assert (world.volume / HWPX).read_bytes() == originals['A'] and a.state()['dirty'] is True, 'A was neither saved nor cleaned by closing C'
-        assert targets(a.tag) == [] and targets(c.tag) == [str(world.volume / TABLE)]
-        assert_all_safe(h)
-
-
-if MODULE and ARGS.workspace:
-    def child_tab(h, before_ids, viewport=(960, 900)):
-        """Play the native root: a workspaceNew/OpenRecent created exactly one tab; start its EditorSession (a realm with that tab's id)."""
-        fresh_ids = [t['id'] for t in oracle()['tabs'] if t['id'] not in before_ids]
-        assert len(fresh_ids) == 1, ('exactly one new tab expected', fresh_ids)
-        r = Realm(browser, world, 'child', viewport, tag=fresh_ids[0], inplace_open=True)
-        h['realms'].append(r)
-        return r
-
-    @scenario
-    def new_open_and_recent_children_start_in_their_own_session_without_recursion(h):
-        """workspace.openRecent / openDocument create ONE child tab each; the child opens the document in place in its OWN session (recentOpen / pickFile only there) even when readiness is slow, sends no workspaceNew itself, a reload sees a blank action, a cancelled open drops only the clean opener tab"""
-        (a,) = realms(h, ['A'])
-        wait_tabs(a, 1)
-        a.open_doc(HWPX_NAME)
-        recents = a.ev("AndroidStudioHost.request('recentList')")
-        assert recents and all(len(r['id']) == 64 and set(r['id']) <= set('0123456789abcdef') for r in recents), ('recent ids must be the real 64-hex provider ids', recents)
-        recent_id = next(r['id'] for r in recents if r['fileName'] == HWPX_NAME)
-        # --- recent
-        known = {t['id'] for t in oracle()['tabs']}
-        assert a.ev(f"AndroidStudioHost.workspace.openRecent({json.dumps(recent_id)})") is True
-        child = child_tab(h, known)
-        for op in ('fontList', 'recentOpen', 'read'):  # make readiness/middleware slow: a flag cleared right after the synchronous execute() would now be too early
-            world.ctl(f'/__delay?op={op}&ms=1200&view={child.tag}')
-        child.boot(blank=False)
-        child.wait_state(hasDocument=True, fileName=HWPX_NAME)
-        assert [o['args'] for o in world.ops(child.tag, 'workspaceNew')] == [] and world.ops(child.tag, 'workspaceOpenRecent') == [], 'the child must open in place, never ask for another tab'
-        assert len(world.ops(child.tag, 'recentOpen')) == 1 and world.ops(a.tag, 'recentOpen') == [], 'recent id resolved ONLY in the child session'
-        assert a.state()['fileName'] == HWPX_NAME and not a.state()['dirty'] and len(oracle()['tabs']) == 2, 'origin document untouched, exactly one tab added'
-        assert oracle()['pendingInitial'] == {}, 'the initial action was consumed'
-        # reload of the child: native hands out blank now
-        world.ctl('/__restart')
-        again = Realm(browser, world, 'child', (960, 900), tag=child.tag, inplace_open=True)
-        child.close()
-        h['realms'][h['realms'].index(child)] = again
-        again.boot(blank=True)
-        # --- open (picker inside the new tab)
-        known = {t['id'] for t in oracle()['tabs']}
-        assert a.ev('AndroidStudioHost.workspace.openDocument()') is True
-        opener = child_tab(h, known)
-        world.ctl(f'/__pick?view={opener.tag}&name=picked.hwp', (wh.FIXTURES / 'blank.hwp').read_bytes())  # consumed only when the user presses 파일 선택
-        world.ctl(f'/__delay?op=fontList&ms=1200&view={opener.tag}')
-        opener.boot(blank=False)
-        opener.host_dialog().locator('#android-host-title').filter(has_text='문서 열기').wait_for(timeout=30000)  # in-place file:open in the NEW tab shows the host open dialog
-        opener.host_dialog().get_by_role('button', name='파일 선택').click()
-        opener.wait_state(hasDocument=True, fileName='picked.hwp')
-        assert len(world.ops(opener.tag, 'pickFile')) == 1 and world.ops(opener.tag, 'workspaceNew') == [], 'picker once, in the new tab, no recursion'
-        assert world.ops(a.tag, 'pickFile') == [], 'the picker belongs to the new tab, not the origin'
-        # --- open cancelled
-        known = {t['id'] for t in oracle()['tabs']}
-        assert a.ev('AndroidStudioHost.workspace.openDocument()') is True
-        cancelled = child_tab(h, known)
-        cancelled.boot(blank=False)
-        cancelled.host_dialog().locator('#android-host-title').filter(has_text='문서 열기').wait_for(timeout=30000)
-        cancelled.page.keyboard.press('Escape')  # the user cancels the open dialog of the new tab
-        end = time.time() + 20
-        while time.time() < end and cancelled.tag in [t['id'] for t in oracle()['tabs']]:
-            cancelled.sleep(0.2)
-        left = [t['id'] for t in oracle()['tabs']]
-        assert cancelled.tag not in left and a.tag in left and again.tag in left and opener.tag in left, ('cancel must drop only the clean opener tab', left)
-        assert [o['args'] for o in world.ops(cancelled.tag, 'workspaceInitialDone')] == [{'cancelled': True}]
-        assert_all_safe(h)
-
-    @scenario
-    def capable_native_with_failed_handshake_fails_closed_without_inplace_fallback(h):
-        """workspaceEnabled()=true but workspaceReady fails (bridge V2): visible error dialog, no tab strip, enabled stays true, new/open keep asking native (workspaceNew) and NEVER run the in-place newDocument"""
+    def pending_recovery_remains_reachable_after_cancelling(h):
         world.reset()
-        world.enable_workspace(TABS['A'])
-        world.ctl(f'/__fail?op=workspaceReady&view={TABS["A"]}&times=20&message=' + urllib.parse.quote('작업 공간을 시작하지 못했어요'))
-        r = Realm(browser, world, 'A', inplace_open=True)
-        h['realms'] = [r]
-        r.boot(blank=False)
-        r.sleep(1.5)
-        assert r.ev("document.querySelector('.ws-tabs') === null"), 'no tab strip after a failed handshake'
-        assert world.ops(r.tag, 'workspaceReady'), 'the capability must have triggered the handshake'
-        notice = r.ev("[...document.querySelectorAll('dialog[open], .dialog-wrap, [role=alert], body')].some(d => /작업 공간|문서 탭을 시작하지 못했어요/.test(d.innerText))") or any('작업 공간' in m for _, m in r.dialogs)
-        assert notice, ('fail closed needs a visible notice', r.dialogs)
-        assert r.ev('window.AndroidStudioHost.workspace.enabled') is True, 'V2: a capable host stays routed to native after a failed handshake (it does not fall back to in-place)'
-        before = len(world.ops(r.tag, 'newDocument'))
-        r.ev("Promise.resolve(rhwpStudio.automation.execute('file:new-doc', {}, {allowDialog: true})).catch(() => null)")
-        r.sleep(1.0)
-        assert len(world.ops(r.tag, 'newDocument')) == before, 'no in-place new document after a failed handshake'
-        assert len(world.ops(r.tag, 'workspaceNew')) >= 1, 'new keeps asking native (it is never silently redirected in place)'
-        for kind, text in list(r.console):
-            assert '작업 공간' in text or 'workspace' in text.lower(), ('only the announced handshake failure may appear in the console', kind, text)
-        r.console.clear()
-        r.dialogs.clear()
-        assert_all_safe(h)
-
-    @scenario
-    def routing_follows_the_capability_before_the_slow_ready_handshake(h):
-        """With workspaceReady and fontList slow, file:new-doc already goes to workspaceNew (capability, not handshake, enables routing); it never starts an in-place newDocument"""
-        world.reset()
-        world.enable_workspace(TABS['A'])
-        world.ctl(f'/__delay?op=workspaceReady&ms=2500&view={TABS["A"]}')
-        world.ctl(f'/__delay?op=fontList&ms=2500&view={TABS["A"]}')
-        r = Realm(browser, world, 'A', inplace_open=True)
-        h['realms'] = [r]
-        r.page.goto(f'{world.base}/studio/index.html?view={r.tag}')
-        r.wait("!!(window.rhwpStudio && window.rhwpStudio.automation && window.AndroidStudioHost && window.AndroidStudioHost.workspace)", 60, 'automation + synchronous workspace object')
-        r.ev("Promise.resolve(rhwpStudio.automation.execute('file:new-doc', {}, {allowDialog: true})).catch(() => null)")
-        end = time.time() + 20
-        while time.time() < end and not world.ops(r.tag, 'workspaceNew'):
-            r.sleep(0.2)
-        assert len(world.ops(r.tag, 'workspaceNew')) == 1, 'routing must follow the capability before the handshake completes'
-        assert world.ops(r.tag, 'newDocument') == [], 'no in-place new document'
+        world.enable_workspace(TABS['A'], TABS['B'], waiting=[TABS['C'], TABS['D']])
+        a = Realm(browser, world, 'A').boot()
+        h['realms'] = [a]
+        a.type_marker('RECOVERY-GUARD ')
+        a.page.get_by_role('button', name='대기 복구 문서 (2)').click()
+        world.ctl('/__workspace?recover=' + TABS['C'])
+        save_prompt(a).get_by_role('button', name='취소').click()
+        a.wait("!document.querySelector('.modal-overlay')")
+        cancelled = wait_layout(lambda state: not state['pendingCloseTokens'])
+        assert cancelled['waiting'] == [TABS['C'], TABS['D']]
+        assert a.state()['dirty'] and cancelled['visible'] == [TABS['A'], TABS['B']]
+        world.ctl('/__workspace?recover=' + TABS['C'])
+        save_prompt(a).get_by_role('button', name='저장 안 함').click()
+        replaced = wait_layout(lambda state: state['activeId'] == TABS['C'])
+        assert replaced['visible'] == [TABS['C'], TABS['B']] and replaced['waiting'] == [TABS['D']]
+        replacement = Realm(browser, world, 'C').boot()
+        h['realms'].append(replacement)
+        replacement.page.get_by_role('button', name='대기 복구 문서 (1)').wait_for()
         assert_all_safe(h)
 
 
-# ---------------------------------------------------------------------------------------------------- runner
 def run_all():
     wanted = {x for x in ARGS.only.split(',') if x}
     failed = 0

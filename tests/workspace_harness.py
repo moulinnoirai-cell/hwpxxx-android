@@ -1,6 +1,6 @@
 """Harness for tests/studio-workspace.py: one preview server (multi-session native MOCK) + several tagged real-Studio realms.
 
-REAL   : production Studio bundle + WASM, real studio-host.js, the real workspace-tabs.mjs DOM (rendered in the real #menu-bar, real mouse drag),
+REAL   : production Studio bundle + WASM, real studio-host.js, the real workspace-tabs.mjs DOM (rendered in the real #menu-bar),
          strict production CSP (no bypass_csp), real keyboard/mouse in Chromium, independent re-opening of saved files in a separate Node WASM instance.
 MOCK   : OfflineNative (tests/preview-server.mjs, one session per view tag, synchronous workspaceEnabled() capability) and the workspace controller
          (tests/workspace-oracle.mjs). `?view=<id>` is a TEST-SHIM-ONLY device: the Android WebView never gets a query URI, native identifies the session itself.
@@ -98,8 +98,8 @@ class World:
         self.ctl('/__config?strict=' + ('1' if strict else '0'))
         self.ctl('/__grant?1')
 
-    def enable_workspace(self, *tags, split=False):
-        return self.ctl('/__workspace?enable=1&tabs=' + ','.join(tags) + ('&split=1' if split else ''))
+    def enable_workspace(self, *tags, waiting=()):
+        return self.ctl('/__workspace?enable=1&panes=' + ','.join(tags) + '&waiting=' + ','.join(waiting))
 
     def close(self):
         self.server.terminate()
@@ -109,10 +109,8 @@ class World:
 class Realm:
     """One EditorSession stand-in: its own browser context (own JS realm/WASM/storage) + its own native view tag. Nothing is filtered."""
 
-    def __init__(self, browser, world, label, viewport=(960, 900), tag=None, inplace_open=False):
-        # tag=None: the well-known tab id of `label`; an explicit tag plays a tab that the native root created later (workspaceNew/OpenRecent child).
-        # inplace_open: in workspace mode Ctrl+O/Ctrl+N open a NEW TAB by design, so documents are loaded through the legacy in-place launch path instead.
-        self.world, self.label, self.tag, self.viewport, self.inplace_open = world, label, tag or TABS[label], viewport, inplace_open
+    def __init__(self, browser, world, label, viewport=(960, 900), tag=None):
+        self.world, self.label, self.tag, self.viewport = world, label, tag or TABS[label], viewport
         self.context = browser.new_context(viewport={'width': viewport[0], 'height': viewport[1]}, permissions=['clipboard-read', 'clipboard-write'])
         self.page = self.context.new_page()
         self.cdp = self.context.new_cdp_session(self.page)
@@ -174,7 +172,7 @@ class Realm:
         return self.page.locator('.dialog-wrap')
 
     def launch_doc(self, name, folder=None):
-        """Legacy in-place open of a file on the shared volume (the path external-open/launchQueue uses; unchanged by the workspace)."""
+        """Open through the Studio launch queue with a handle owned by this realm."""
         found = [p for p in self.world.volume.rglob('*') if p.is_file() and name in p.name and '_백업_' not in p.name and (not folder or folder in p.parent.as_posix())]
         assert len(found) == 1, ('launch_doc needs exactly one match', name, folder, found)
         p = found[0]
@@ -183,13 +181,10 @@ class Realm:
         self.ev(f"(() => {{ AndroidStudioHost.launch({json.dumps(meta)}); return true; }})()")
 
     def open_doc(self, name, key='Control+o', folder=None, wait=True):
-        if self.inplace_open:
-            self.launch_doc(name, folder)
-        else:
-            self.page.keyboard.press(key)
-            self.page.get_by_role('searchbox', name='문서 이름 검색').fill(name)
-            rows = self.page.locator('.android-host-list button').filter(has_text=name)
-            (rows.filter(has_text=folder) if folder else rows).first.click()
+        self.page.keyboard.press(key)
+        self.page.get_by_role('searchbox', name='문서 이름 검색').fill(name)
+        rows = self.page.locator('.android-host-list button').filter(has_text=name)
+        (rows.filter(has_text=folder) if folder else rows).first.click()
         if not wait:
             return None
         self.wait("document.querySelectorAll('#scroll-container canvas').length > 0", 60, 'document canvas')

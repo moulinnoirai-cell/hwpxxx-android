@@ -31,7 +31,7 @@ async function studioPage(timeout=90000){
 // Playwright's waitForFunction evaluates in the page's main world, which the strict production CSP (no unsafe-eval) refuses: poll with page.evaluate instead.
 const waitFn=async(fn,arg,timeout=20000)=>{const end=Date.now()+timeout;let last;while(Date.now()<end){try{if(await page.evaluate(fn,arg))return true;}catch(e){last=e;}await pause(250);}throw new Error('timed out waiting for a page condition'+(last?': '+String(last.message).slice(0,120):''));};
 let cdp=null;
-// The shell replaces the editor WebView right after start (workspace startup), which closes the first CDP target: re-attach and wait for a document before every scenario.
+// A cold start may restore a different set of panes. Re-attach and wait for a ready document before each scenario.
 async function ensureStudio(){
  for(let attempt=0;attempt<3;attempt++){
   try{
@@ -111,25 +111,51 @@ async function selectWord(fromEnd){await page.keyboard.press('Control+End');for(
   fs.writeFileSync(path.join(qa,'studio-perf-snapshot.json'),JSON.stringify(snap,null,2));
   assert(snap.summary['input.afterEdit'],'input path recorded');
   return {detail:Object.fromEntries(Object.entries(snap.summary).map(([k,v])=>[k,{n:v.count,max:v.maxMs,p95:v.p95Ms}]))};});
- await scenario('tab limit is five (new tab control disables at five)',async()=>{
-  const snapshot=async()=>{let max=0,disabled=false;for(const ctx of browser.contexts())for(const p of ctx.pages()){if(p.isClosed())continue;try{const r=await p.evaluate(()=>({n:document.querySelectorAll('.ws-tab').length,d:document.querySelector('[data-ws-action="new"]')?.getAttribute('aria-disabled')==='true'}));max=Math.max(max,r.n);disabled=disabled||r.d;}catch{}}return {max,disabled};};
-  // Click the new-tab control of any WebView that shows an enabled one; each new tab brings up another WebView + WASM, so wait for the count to rise.
-  const clickNew=async()=>{for(const ctx of browser.contexts())for(const p of ctx.pages()){if(p.isClosed())continue;try{const ok=await p.evaluate(()=>{const b=document.querySelector('[data-ws-action="new"]');if(!b||b.getAttribute('aria-disabled')==='true')return false;const r=b.getBoundingClientRect();return r.width>0&&r.height>0;});if(ok){await p.locator('[data-ws-action="new"]').click({timeout:5000});return true;}}catch{}}return false;};
-  let state=await snapshot();
-  for(let i=0;i<8&&state.max<5;i++){
-   const before=state.max;
-   if(!await clickNew()){await pause(3000);state=await snapshot();continue;}
-   const end=Date.now()+45000;
-   while(Date.now()<end){await pause(1500);state=await snapshot();if(state.max>before)break;}
-   console.log('tabs after click',i+1,JSON.stringify(state));
+ await scenario('split opens exactly one right pane, opens files there in place, and closes only that pane',async()=>{
+  const left=page, control='[data-ws-action="split"]';
+  const editors=async()=>{
+   const live=[];
+   for(const context of browser.contexts())for(const candidate of context.pages()){
+    if(!candidate.isClosed()&&await candidate.evaluate(()=>!!document.querySelector('.ws-pane')).catch(()=>false))live.push(candidate);
+   }
+   return live;
+  };
+  await left.locator(control).waitFor();
+  assert.equal((await editors()).length,1);
+  assert.equal(await left.locator('.ws-pane button').count(),1);
+  assert.equal(await left.locator('[role="tablist"]').count(),0);
+  await left.locator(control).click();
+  let right;
+  await waitFn(()=>document.querySelector('[data-ws-action="split"]')?.getAttribute('aria-pressed')==='true');
+  for(let attempt=0;attempt<60&&!right;attempt++){
+   const pages=await editors();
+   assert(pages.length<=2,'at most two attached editors');
+   right=pages.find(candidate=>candidate!==left);
+   if(!right)await pause(500);
   }
-  // every WebView's strip is updated by a native broadcast after the fifth tab exists: wait for the disabled control
-  for(let i=0;i<20&&state.max>=5&&!state.disabled;i++){await pause(1500);state=await snapshot();}
-  shot('tabs');
-  assert(state.max<=5,'never more than five tabs: '+state.max);
-  assert(state.max===5&&state.disabled,'five tabs reached and the new-tab control is disabled: '+JSON.stringify(state));
-  assert(!await clickNew(),'no enabled new-tab control is left once five tabs are open');
-  return {detail:state};});
+  assert(right,'right pane attached');
+  await right.locator('.ws-pane.is-active').waitFor({timeout:60000});
+  await right.locator('.ws-title').getByText('새 문서.hwp',{exact:true}).waitFor();
+  await right.evaluate(()=>AndroidStudioHost.request('workspaceSplit',{enabled:true}));
+  assert.equal((await editors()).length,2);
+
+  sh('mkdir','-p','/sdcard/Download/hwpxxx-split-qa');
+  adb('push','tests/fixtures/문서.hwp','/sdcard/Download/hwpxxx-split-qa/split-in-place.hwp');
+  const leftBefore=await left.evaluate(()=>rhwpStudio.android.getState().fileName);
+  await right.evaluate(()=>rhwpStudio.automation.execute('file:open',{}, {allowDialog:true}));
+  await right.getByRole('searchbox',{name:'문서 이름 검색'}).fill('split-in-place.hwp');
+  await right.locator('.android-host-list button').filter({hasText:'split-in-place.hwp'}).first().click();
+  await right.locator('.ws-title').getByText('split-in-place.hwp',{exact:true}).waitFor();
+  assert.equal(await left.evaluate(()=>rhwpStudio.android.getState().fileName),leftBefore);
+  assert.equal((await editors()).length,2);
+  await left.evaluate(()=>AndroidStudioHost.request('workspaceFocus'));
+  await left.locator('.ws-pane.is-active').waitFor();
+  await left.locator(control).click();
+  await waitFn(()=>document.querySelector('[data-ws-action="split"]')?.getAttribute('aria-pressed')==='false');
+  assert.equal((await editors()).length,1);
+  assert.equal(await left.evaluate(()=>rhwpStudio.android.getState().fileName),leftBefore);
+  shot('split');
+ });
  const real=results.filter(r=>!r.skipped);
  fs.writeFileSync(path.join(qa,'studio-suite.json'),JSON.stringify({results,pageErrors:errors.slice(0,10)},null,2));
  console.log('STUDIO_SUITE_RESULTS',JSON.stringify(results.map(r=>({n:r.name,ok:r.passed,skip:!!r.skipped}))));

@@ -19,13 +19,13 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Atomic persistence of the workspace layout. Stores ONLY opaque tab UUIDs, their order, pane assignment and active/recent ids.
+ * Atomic persistence of the workspace layout. Stores opaque UUIDs for visible panes and waiting recovery owners.
  * Never document names, text, passwords or URI/paths. Loading never modifies or deletes anything; a bad file is reported, not discarded.
  */
 public final class WorkspaceStateStore {
-    private static final String MAGIC = "HWPXXX-WORKSPACE 1";
-    static final int MAX_BYTES = 2048;
-    private static final int MAX_LINES = 64;
+    private static final String LEGACY_MAGIC = "HWPXXX-WORKSPACE 1";
+    private static final String MAGIC = "HWPXXX-WORKSPACE 2";
+    static final int MAX_BYTES = 1024 * 1024;
 
     /** Atomic-move seam (tests inject failures). */
     public interface Mover { void move(Path from, Path to) throws IOException; }
@@ -34,9 +34,9 @@ public final class WorkspaceStateStore {
 
     public static final class Loaded {
         public final Status status;
-        public final WorkspaceModel model;
+        public final WorkspaceModel.State state;
         public final String reason;
-        Loaded(Status status, WorkspaceModel model, String reason) { this.status = status; this.model = model; this.reason = reason; }
+        Loaded(Status status, WorkspaceModel.State state, String reason) { this.status = status; this.state = state; this.reason = reason; }
     }
 
     private static final Mover ATOMIC = (from, to) -> {
@@ -66,7 +66,7 @@ public final class WorkspaceStateStore {
             return new Loaded(Status.UNREADABLE, null, "state file unreadable");
         }
         try {
-            return new Loaded(Status.OK, WorkspaceModel.restore(parse(data)), "");
+            return new Loaded(Status.OK, WorkspaceModel.validate(parse(data)), "");
         } catch (IllegalArgumentException e) {
             return new Loaded(Status.INVALID, null, "invalid workspace state");
         }
@@ -76,6 +76,7 @@ public final class WorkspaceStateStore {
         if (model == null) throw new IllegalArgumentException();
         if (model.isEmpty()) { clear(); return; }
         byte[] data = encode(model.exportState());
+        if (data.length > MAX_BYTES) throw new IOException("state file size");
         File dir = file.getParentFile();
         if (dir != null && !dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) throw new IOException("state directory");
         boolean moved = false;
@@ -107,7 +108,13 @@ public final class WorkspaceStateStore {
     // ---------------------------------------------------------------- format
 
     static byte[] encode(WorkspaceModel.State s) {
-        StringBuilder b = new StringBuilder(MAGIC).append('\n');
+        return encode(s, MAGIC);
+    }
+
+    static byte[] encodeLegacy(WorkspaceModel.State s) { return encode(s, LEGACY_MAGIC); }
+
+    private static byte[] encode(WorkspaceModel.State s, String magic) {
+        StringBuilder b = new StringBuilder(magic).append('\n');
         b.append("active ").append(s.activeId).append('\n');
         b.append("primary ").append(s.primaryId).append('\n');
         b.append("secondary ").append(s.secondaryId == null ? "-" : s.secondaryId).append('\n');
@@ -124,7 +131,8 @@ public final class WorkspaceStateStore {
         String text = new String(data, StandardCharsets.US_ASCII);
         if (!text.endsWith("\n")) throw new IllegalArgumentException("truncated");
         String[] lines = text.substring(0, text.length() - 1).split("\n", -1);
-        if (lines.length < 6 || lines.length > MAX_LINES || !MAGIC.equals(lines[0])) throw new IllegalArgumentException("header");
+        boolean legacy = LEGACY_MAGIC.equals(lines[0]);
+        if (lines.length < 6 || (!legacy && !MAGIC.equals(lines[0])) || (legacy && data.length > 2048)) throw new IllegalArgumentException("header");
         String last = lines[lines.length - 1];
         if (!last.startsWith("sum ")) throw new IllegalArgumentException("checksum missing");
         int bodyLen = text.length() - last.length() - 1;
@@ -155,6 +163,8 @@ public final class WorkspaceStateStore {
         }
         if (active == null || primary == null || !haveSecondary || splitText == null) throw new IllegalArgumentException("missing key");
         if (!splitText.equals("0") && !splitText.equals("1")) throw new IllegalArgumentException("split");
+        if (legacy && tabs.size() > WorkspaceModel.LEGACY_MAX_TABS) throw new IllegalArgumentException("legacy owner count");
+        if (!legacy && !recent.isEmpty()) throw new IllegalArgumentException("unexpected focus history");
         return new WorkspaceModel.State(tabs, active, primary, secondary, splitText.equals("1"), recent);
     }
 
