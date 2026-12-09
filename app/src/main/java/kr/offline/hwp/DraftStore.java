@@ -20,10 +20,8 @@ final class DraftStore {
     }
     private final File dir;
     private final Budget budget;
-    private final boolean preserveRecovery;
     DraftStore(File dir)throws IOException{this(dir,null);}
-    DraftStore(File dir,Budget budget)throws IOException{this(dir,budget,false);}
-    DraftStore(File dir,Budget budget,boolean preserveRecovery)throws IOException{this.dir=dir.getCanonicalFile();this.budget=budget;this.preserveRecovery=preserveRecovery;if(!this.dir.isDirectory()&&!this.dir.mkdirs())throw new IOException("복구 폴더를 만들 수 없어요.");}
+    DraftStore(File dir,Budget budget)throws IOException{this.dir=dir.getCanonicalFile();this.budget=budget;if(!this.dir.isDirectory()&&!this.dir.mkdirs())throw new IOException("복구 폴더를 만들 수 없어요.");}
     static String key(String documentId)throws IOException{return FileStore.sha(documentId.getBytes(StandardCharsets.UTF_8)).substring(0,32);}
     static boolean validKey(String key){return key!=null&&key.matches("[0-9a-f]{32}");}
     private File bytes(String key){return new File(dir,key+".draft");}
@@ -44,13 +42,6 @@ final class DraftStore {
         ByteArrayOutputStream metadata=new ByteArrayOutputStream();
         try(Writer w=new OutputStreamWriter(metadata,StandardCharsets.UTF_8)){p.store(w,null);}
         byte[] metadataBytes=metadata.toByteArray();
-        if(preserveRecovery){
-            long total=data.length;int count=1;
-            for(Map<String,String> record:list())if(!key.equals(record.get("key"))){
-                total+=Long.parseLong(record.get("size"));count++;
-            }
-            if(count>MAX_DRAFTS||total>MAX_TOTAL)throw new IOException("문서 복구 자료 한도에 도달했어요. 기존 자료는 보존했어요.");
-        }
         if(budget!=null)budget.admit(dir,key,data.length,metadataBytes.length);
         File tempBytes=File.createTempFile(".draft-",".tmp",dir),tempMeta=File.createTempFile(".draft-",".tmp",dir);
         try {
@@ -59,7 +50,7 @@ final class DraftStore {
             Files.move(tempBytes.toPath(),bytes(key).toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
             Files.move(tempMeta.toPath(),meta(key).toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
         } finally {tempBytes.delete();tempMeta.delete();}
-        if(!preserveRecovery)trim(key);
+        trim(key);
     }
     private void trim(String keep)throws IOException {
         List<Map<String,String>> all=list();
@@ -70,22 +61,35 @@ final class DraftStore {
             if(!m.get("key").equals(keep)&&(n>MAX_DRAFTS||total>MAX_TOTAL))delete(m.get("key"));
         }
     }
-    /** Valid drafts, newest first. Workspace owners retain existing recovery until explicitly discarded. */
+    /** Valid drafts, newest first. Expired, half-written or orphaned files are removed. */
     synchronized List<Map<String,String>> list()throws IOException {
+        return list(false);
+    }
+    /** A waiting owner may keep complete expired records until its pane opens. */
+    synchronized List<Map<String,String>> list(boolean keepExpired)throws IOException {
         List<Map<String,String>> out=new ArrayList<>();File[] files=dir.listFiles();if(files==null)return out;
         long now=System.currentTimeMillis();
         for(File f:files) {
             String n=f.getName();
-            if(n.startsWith(".draft-")){if(!preserveRecovery&&now-f.lastModified()>60_000)f.delete();continue;}
+            if(cleanIncompleteFile(f,now)||n.startsWith(".draft-"))continue;
             String key=n.indexOf('.')>0?n.substring(0,n.indexOf('.')):"";
             if(!validKey(key)){continue;}
-            if(!preserveRecovery&&n.endsWith(".draft")&&!meta(key).isFile()&&now-f.lastModified()>60_000){f.delete();continue;}
             if(!n.endsWith(".meta"))continue;
             Map<String,String> info=load(key);
-            if(info==null||!bytes(key).isFile()||bytes(key).length()!=Long.parseLong(info.getOrDefault("size","-1"))||(!preserveRecovery&&now-Long.parseLong(info.getOrDefault("savedAt","0"))>MAX_AGE_MS)){if(!preserveRecovery)delete(key);continue;}
+            if(info==null||!bytes(key).isFile()||bytes(key).length()!=Long.parseLong(info.getOrDefault("size","-1"))||(!keepExpired&&now-Long.parseLong(info.getOrDefault("savedAt","0"))>MAX_AGE_MS)){delete(key);continue;}
             out.add(info);
         }
         Collections.sort(out,(a,b)->Long.compare(Long.parseLong(b.get("savedAt")),Long.parseLong(a.get("savedAt"))));return out;
+    }
+    static boolean cleanIncompleteFile(File file,long now){
+        String name=file.getName();
+        if(now-file.lastModified()<=60_000||!file.isFile())return false;
+        if(name.startsWith(".draft-")&&name.endsWith(".tmp"))return file.delete();
+        if(name.endsWith(".draft")){
+            String key=name.substring(0,name.length()-6);
+            if(validKey(key)&&!new File(file.getParentFile(),key+".meta").isFile())return file.delete();
+        }
+        return false;
     }
     private Map<String,String> load(String key) {
         try(Reader r=new InputStreamReader(new FileInputStream(meta(key)),StandardCharsets.UTF_8)){

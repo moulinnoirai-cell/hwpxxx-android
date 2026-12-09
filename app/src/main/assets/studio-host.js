@@ -22,7 +22,7 @@
     version: 1, enabled: workspaceCapable,
     newDocument: () => false,
     openDocument: () => false,
-    openRecent: () => false,
+    openRecent: id => workspace.enabled && request('matchRecentSource', {id}).catch(() => false),
   };
   host.workspace = workspace;
   let sequence = 0, currentDialog = null, readyStudio = null, fontIntegration = null;
@@ -329,18 +329,24 @@
     const state = readyStudio?.android?.getState();
     return state?.fileHandle ? handles.get(state.fileHandle) : null;
   }
+  host.matchesOpenSource = (uriKey, id) => {
+    const source = activeSource();
+    return !!source && ((!!uriKey && source.uriKey === uriKey) || (!!id && source.meta?.id === id));
+  };
   const isImportSource = meta => meta?.format === 'pdf' || meta?.readOnly === true;
   function makeHandle(info) {
-    const record = {meta: info.meta || null, target: info.target || info.meta?.path || null, name: String(info.name || info.meta?.name || '문서.hwp'), sha: info.sha || null, source: info.source || null, overwrite: info.overwrite === true};
+    const record = {meta: info.meta || null, uriKey: info.meta?.uriKey || '', target: info.target || info.meta?.path || null, name: String(info.name || info.meta?.name || '문서.hwp'), sha: info.sha || null, source: info.source || null, overwrite: info.overwrite === true};
     // "Replacing" the very document that is open is an ordinary save of it (its own baseline hash), not an overwrite of another file.
     const own = record.source?.meta;
-    if (record.overwrite && own && !own.external && !own.draft && !isImportSource(own) && own.path === record.target) { record.meta = own; record.sha = record.source.sha || null; record.overwrite = false; }
+    if (record.overwrite && own && !own.external && !own.draft && !isImportSource(own) && own.path === record.target) { record.meta = own; record.uriKey = record.source.uriKey; record.sha = record.source.sha || null; record.overwrite = false; }
     let writing = false;
     const handle = {
       kind: 'file', get name() { return record.name; },
       async getFile() {
         if (!record.meta) throw denied('아직 저장하지 않은 문서예요.');
-        const result = await readRecord(record.meta); record.meta = result.meta; record.sha = result.sha;
+        const result = await readRecord(record.meta);
+        record.uriKey = result.meta.uriKey || (record.meta.id === result.meta.id ? record.uriKey : '');
+        record.meta = result.meta; record.sha = result.sha;
         return new File([result.bytes], record.name, {
           type: result.meta.format === 'pdf' ? 'application/pdf' : '',
           lastModified: result.meta.modified || Date.now(),
@@ -384,6 +390,7 @@
               token = await request('beginSave', {id, target: record.target, replace, overwrite: !replace && record.overwrite, sha: replace ? record.sha : '', backup: replace, length: bytes.length, format: extension(record.name), studio: true});
               await upload(token, bytes);
               const result = await request('finishSave', {token}); token = null;
+              if (record.meta?.id !== result.meta.id) record.uriKey = result.meta.uriKey || '';
               record.meta = result.meta; record.target = result.meta.path; record.sha = result.sha; record.source = null; record.overwrite = false;
               if (result.backup) announce('저장했어요. 원본 백업: ' + result.backup.name);
             } catch (error) {
@@ -518,7 +525,7 @@
     finally { draining = false; }
   }
   // The PWA consumer has no completion callback. Observe only its save prompt for cancellation feedback.
-  function watchIncomingSavePrompt(meta) {
+  function watchIncomingSavePrompt() {
     if (!readyStudio?.android?.getState().dirty) return;
     let prompt, timer, accepted = false;
     const observer = new MutationObserver(() => {
@@ -527,7 +534,6 @@
         stop();
         if (!accepted) {
           announce('지금 문서를 그대로 두고 열지 않았어요.');
-          void request('discardOpenSelection', {id: meta.id}).catch(() => {});
         }
         return;
       }
@@ -554,6 +560,7 @@
   }
   async function launch(meta, waitForDispatch = false) {
     if (typeof consumer !== 'function') throw new Error('편집기를 준비하고 있어요.');
+    if (host.matchesOpenSource(meta.uriKey, meta.id)) { announce('이미 열려 있는 문서예요.'); return; }
     const handle = makeHandle({meta});
     const getFile = handle.getFile;
     let dispatched, deadline;
@@ -570,7 +577,7 @@
         file.arrayBuffer = async () => {
           try {
             const bytes = await arrayBuffer();
-            watchIncomingSavePrompt(meta);
+            watchIncomingSavePrompt();
             return bytes;
           } finally { dispatched?.(); }
         };

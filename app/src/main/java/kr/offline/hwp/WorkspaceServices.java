@@ -6,6 +6,7 @@ import android.security.keystore.KeyProperties;
 import java.io.File;
 import java.io.InputStream;
 import java.io.FileInputStream;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.io.IOException;
 import java.io.RandomAccessFile;
@@ -17,11 +18,15 @@ import java.nio.file.LinkOption;
 import java.nio.file.StandardCopyOption;
 import java.security.KeyStore;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.Map;
+import java.util.Properties;
+import java.util.Set;
 import java.util.UUID;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -115,20 +120,20 @@ final class WorkspaceServices {
         requireTabId(tabId);
         synchronized(draftLock){
         DraftStore store=drafts.get(tabId);
-        if(store==null){store=new DraftStore(new File(new File(filesDir,"recovery-tabs"),tabId),recoveryBudget,true);drafts.put(tabId,store);}
+        if(store==null){store=new DraftStore(new File(new File(filesDir,"recovery-tabs"),tabId),recoveryBudget);drafts.put(tabId,store);}
         return store;
         }
     }
     private File tabRecoveryDirectory(String tabId)throws IOException {requireTabId(tabId);return new File(new File(filesDir,"recovery-tabs"),tabId);}
     /** Names of the recovery drafts a tab still holds (newest first); empty when it holds none. Never creates the folder. */
     List<String> tabRecoveryNames(String tabId)throws IOException {
+        return tabRecoveryNames(tabId,false);
+    }
+    List<String> tabRecoveryNames(String tabId,boolean keepExpired)throws IOException {
         File directory=tabRecoveryDirectory(tabId);
-        if(tabId.equals(readLegacyOwner())&&hasRecoveryPair(new File(filesDir,"recovery")))
-            throw new IOException("이전 복구 자료를 모두 옮기지 못했어요.");
         if(!hasRecoveryPair(directory))return Collections.emptyList();
         List<String> names=new ArrayList<>();
-        for(Map<String,String> draft:draftStoreFor(tabId).list())names.add(draft.getOrDefault("name",""));
-        if(names.isEmpty())throw new IOException("복구 자료 이름을 읽지 못했어요.");
+        for(Map<String,String> draft:draftStoreFor(tabId).list(keepExpired))names.add(draft.getOrDefault("name",""));
         return Collections.unmodifiableList(names);
     }
     /**
@@ -138,31 +143,24 @@ final class WorkspaceServices {
      */
     void discardTabRecovery(String tabId)throws IOException {
         File directory=tabRecoveryDirectory(tabId);
-        synchronized(migrationLock){
-            boolean ownsLegacy=false;
-            try{ownsLegacy=tabId.equals(readLegacyOwner());}catch(IOException unreadable){/* Leave the unverified legacy owner alone. */}
-            synchronized(draftLock){
-                drafts.remove(tabId);
-                synchronized(recoveryBudget.lock()){
-                    discardRecoveryRecords(directory);
-                    if(ownsLegacy)discardRecoveryRecords(new File(filesDir,"recovery"));
+        synchronized(draftLock){
+            drafts.remove(tabId);
+            synchronized(recoveryBudget.lock()){
+                if(!directory.exists())return;
+                if(!directory.isDirectory()||!directory.getCanonicalFile().equals(directory))throw new IOException("복구 폴더 경로를 사용할 수 없어요.");
+                File[] entries=directory.listFiles();if(entries==null)throw new IOException("복구 폴더를 읽지 못했어요.");
+                IOException failed=null;
+                // Metadata first: a draft without metadata is no longer a recovery record, even if its bytes cannot be removed.
+                for(String suffix:new String[]{".meta",".draft"})for(File entry:entries){
+                    String name=entry.getName();
+                    if(!entry.isFile()||!name.matches("[0-9a-f]{32}\\"+suffix))continue;
+                    if(!entry.delete()&&entry.exists()&&failed==null)failed=new IOException("복구 자료를 모두 지우지 못했어요.");
                 }
+                for(File entry:entries)if(entry.isFile()&&entry.getName().startsWith(".draft-")&&entry.getName().endsWith(".tmp"))entry.delete();
+                directory.delete();// only succeeds when nothing else is left
+                if(failed!=null)throw failed;
             }
         }
-    }
-    private static void discardRecoveryRecords(File directory)throws IOException {
-        if(!directory.exists())return;
-        if(!directory.isDirectory()||!directory.getCanonicalFile().equals(directory))throw new IOException("복구 폴더 경로를 사용할 수 없어요.");
-        File[] entries=directory.listFiles();if(entries==null)throw new IOException("복구 폴더를 읽지 못했어요.");
-        IOException failed=null;
-        for(String suffix:new String[]{".meta",".draft"})for(File entry:entries){
-            String name=entry.getName();
-            if(!entry.isFile()||!name.matches("[0-9a-f]{32}\\"+suffix))continue;
-            if(!entry.delete()&&entry.exists()&&failed==null)failed=new IOException("복구 자료를 모두 지우지 못했어요.");
-        }
-        for(File entry:entries)if(entry.isFile()&&entry.getName().startsWith(".draft-")&&entry.getName().endsWith(".tmp"))entry.delete();
-        directory.delete();
-        if(failed!=null)throw failed;
     }
     boolean hasRecoverableTab(String tabId)throws IOException {
         if(hasRecoveryPair(tabRecoveryDirectory(tabId)))return true;
@@ -234,15 +232,37 @@ final class WorkspaceServices {
         }
     }
 
-    /** Copy committed, readable legacy records before deleting each original pair; failed/unknown files stay. */
-    void migrateLegacyDraftsTo(String tabId)throws IOException {
+    /** Publish the legacy owner before deciding which namespaces are waiting. */
+    void prepareLegacyOwner(String tabId)throws IOException {
         requireTabId(tabId);
         synchronized(migrationLock){
-        File legacyDir=new File(filesDir,"recovery");
-        // Validate/commit ownership before any maintenance or copy can alter legacy records.
-        String legacyOwner=readLegacyOwner();
-        if(legacyDir.isDirectory())legacyOwner=claimLegacyOwner(tabId);
-        if(!legacyDir.isDirectory()||legacyOwner==null)return;
+            if(new File(filesDir,"recovery").isDirectory())claimLegacyOwner(tabId);
+        }
+    }
+    void retryLegacyForOpenedTab(String tabId)throws IOException {
+        requireTabId(tabId);
+        synchronized(migrationLock){
+            File legacyDir=new File(filesDir,"recovery");
+            if(tabId.equals(readLegacyOwner())&&hasRecoveryPair(legacyDir))migrateLegacyRecords(tabId,legacyDir);
+        }
+    }
+
+    /** Copy committed, readable legacy records before deleting each original pair; failed/unknown files stay. */
+    void migrateLegacyDraftsTo(String tabId)throws IOException {
+        migrateLegacyDraftsTo(tabId,Collections.emptyList());
+    }
+    void migrateLegacyDraftsTo(String tabId,Collection<String> pending)throws IOException {
+        requireTabId(tabId);
+        synchronized(migrationLock){
+            File legacyDir=new File(filesDir,"recovery");
+            // Validate/commit ownership before any maintenance or copy can alter legacy records.
+            String legacyOwner=legacyDir.isDirectory()?claimLegacyOwner(tabId):readLegacyOwner();
+            recoveryBudget.maintainOnce(pending,legacyOwner);
+            if(!legacyDir.isDirectory()||legacyOwner==null||pending.contains(legacyOwner))return;
+            migrateLegacyRecords(legacyOwner,legacyDir);
+        }
+    }
+    private void migrateLegacyRecords(String legacyOwner,File legacyDir)throws IOException {
         DraftStore target=draftStoreFor(legacyOwner),legacy=legacyDraftStore();
         File targetDir=new File(new File(filesDir,"recovery-tabs"),legacyOwner);
         File[] entries=legacyDir.listFiles();if(entries==null)throw new IOException("복구 폴더를 읽지 못했어요.");
@@ -270,12 +290,12 @@ final class WorkspaceServices {
             }catch(IOException error){if(failed==null)failed=error;}
         }
         if(failed!=null)throw failed;
-        }
     }
 
     /** Admission is shared across all recovery namespaces; no other tab is evicted to make room. */
     private static final class RecoveryBudget implements DraftStore.Budget {
         private static final Map<String,Object> LOCKS=new HashMap<>();
+        private static final Set<String> MAINTAINED=new HashSet<>();
         private final File root;
         private final Object lock;
         private final long limit;
@@ -283,6 +303,13 @@ final class WorkspaceServices {
             if(limit<1)throw new IllegalArgumentException("recovery budget must be positive");
             this.root=root;this.limit=limit;
             synchronized(LOCKS){lock=LOCKS.computeIfAbsent(root.getPath(),unused->new Object());}
+        }
+        void maintainOnce(Collection<String> pending,String legacyOwner)throws IOException {
+            synchronized(lock){
+                boolean first;
+                synchronized(LOCKS){first=MAINTAINED.add(root.getPath());}
+                if(first)pruneExpired(pending,legacyOwner);
+            }
         }
         public Object lock(){return lock;}
         public void admit(File directory,String key,long documentBytes,long metadataBytes)throws IOException {
@@ -305,6 +332,28 @@ final class WorkspaceServices {
             File[] dirs=tabs.listFiles();if(dirs==null)throw new IOException("복구 폴더를 읽지 못했어요.");
             for(File dir:dirs)if(dir.isDirectory()&&dir.getCanonicalFile().equals(dir))out.add(dir);
             return out;
+        }
+        private void pruneExpired(Collection<String> pending,String legacyOwner)throws IOException {
+            long now=System.currentTimeMillis();
+            for(File dir:directories()){
+                File[] entries=dir.listFiles();if(entries==null)continue;
+                boolean legacy=dir.getParentFile().equals(root);
+                boolean keepExpired=legacy?legacyOwner!=null&&pending.contains(legacyOwner):pending.contains(dir.getName());
+                for(File meta:entries){
+                    if(!legacy&&DraftStore.cleanIncompleteFile(meta,now))continue;
+                    if(keepExpired)continue;
+                    if(!meta.isFile()||!meta.getName().matches("[0-9a-f]{32}\\.meta")||meta.length()>64*1024)continue;
+                    String id=meta.getName().substring(0,32);File data=new File(dir,id+".draft");
+                    try(InputStream input=new FileInputStream(meta)){
+                        Properties p=new Properties();p.load(new InputStreamReader(input,StandardCharsets.UTF_8));
+                        long savedAt=Long.parseLong(p.getProperty("savedAt","0"));
+                        if(savedAt>0&&savedAt<=now&&now-savedAt>DraftStore.MAX_AGE_MS&&data.isFile()){
+                            // Expiry requires a complete, validated pair.
+                            DraftStore reader=new DraftStore(dir);reader.read(id);reader.delete(id);
+                        }
+                    }catch(IOException|RuntimeException unreadable){/* preserve unresolved recovery */}
+                }
+            }
         }
     }
     private static void syncDirectory(File directory)throws IOException {

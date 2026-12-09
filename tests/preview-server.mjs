@@ -85,6 +85,11 @@ function name(n) { if (!n || !n.trim()) throw new Error('이름을 입력해 주
 // upload/draft/state/pdf slots, blobs, picked/open-request handles, source-handle ids, new-document ids, pick/open queues and the private
 // per-tab recovery drafts (= DraftStore for the tab UUID). Shared by every session like WorkspaceServices: the file volume + hash-checked
 // finishSave, fonts, private history/recents, permission, clipboard. This is a protocol mock: it proves nothing about native code/crypto.
+function selectedRecord(id, source) {
+  const {name, bytes, format, mime, uri} = source;
+  return {id, name, folder: '선택한 파일', size: bytes.length, modified: 0, format, mime, external: true,
+    ...(uri && {uriKey: sha(Buffer.from('recent\0uri:' + uri))})};
+}
 const sessions = new Map();
 const TAG = /^[A-Za-z0-9-]{1,64}$/;
 const blankSession = () => ({ docs: new Map(), blobs: new Map(), newDocuments: new Map(), upload: null, pdf: null, printJob: null, draftUpload: null, stateUpload: null, pickQueue: [], openQueue: [], selected: new Map(), drafts: new Map() });
@@ -151,7 +156,7 @@ function workspaceOperation(op, a, origin) {
 
 function operation(op, a, events) {
   // Same ungated set as MainActivity.UNGATED; read/scan re-check the permission for shared-storage documents below.
-  if (!['status', 'release', 'scan', 'read', 'disconnectFolder', 'abortSave', 'abortPdf', 'listDrafts', 'beginDraft', 'finishDraft', 'abortDraft', 'readDraft', 'discardDraft', 'saveChunk', 'fontList', 'newDocument', 'pickFile', 'fontImport', 'fontImportFolder', 'fontRead', 'fontDelete', 'clipboardRead', 'clipboardWrite', 'startPrint', 'printPageBegin', 'printPageChunk', 'printPageEnd', 'printPageFail', 'beginPdfPage', 'finishPdfPage', 'finishPdf', 'permission', 'exit', 'beginClipboardImage', 'finishClipboardImage', 'takeOpenRequests', 'discardOpenSelection', 'historyList', 'beginHistory', 'finishHistory', 'readHistory', 'deleteHistory', 'clearHistory', 'recentList', 'recentAdd', 'recentOpen', 'recentRemove', 'recentClear'].includes(op) && !permission) throw new Error('문서에 접근하려면 파일 접근을 허용해 주세요.');
+  if (!['status', 'release', 'scan', 'read', 'disconnectFolder', 'abortSave', 'abortPdf', 'listDrafts', 'beginDraft', 'finishDraft', 'abortDraft', 'readDraft', 'discardDraft', 'saveChunk', 'fontList', 'newDocument', 'pickFile', 'fontImport', 'fontImportFolder', 'fontRead', 'fontDelete', 'clipboardRead', 'clipboardWrite', 'startPrint', 'printPageBegin', 'printPageChunk', 'printPageEnd', 'printPageFail', 'beginPdfPage', 'finishPdfPage', 'finishPdf', 'permission', 'exit', 'beginClipboardImage', 'finishClipboardImage', 'takeOpenRequests', 'matchRecentSource', 'historyList', 'beginHistory', 'finishHistory', 'readHistory', 'deleteHistory', 'clearHistory', 'recentList', 'recentAdd', 'recentOpen', 'recentRemove', 'recentClear'].includes(op) && !permission) throw new Error('문서에 접근하려면 파일 접근을 허용해 주세요.');
   switch (op) {
     case 'status': return { permission, connectedFolders: termux ? [{ id: 'termux-mock', name: 'Termux · hwpxxx-project', active: true }] : [], volumes: [{ path: volume, name: '내장 저장공간' }], version: '0.2.0', engine: 'rhwp 0.8.7' };
     case 'scan': {
@@ -161,7 +166,7 @@ function operation(op, a, events) {
     }
     case 'cancelScan': return true;
     case 'disconnectFolder': termux = false; events.push(['foldersChanged', true]); return true;
-    case 'read': { if (selected.has(a.id)) { const s = selected.get(a.id), t = putBlob(s.bytes); return { url: '/document/' + t, token: t, sha: sha(s.bytes), meta: { id: a.id, name: s.name, folder: '선택한 파일', size: s.bytes.length, modified: 0, format: s.format, mime: s.mime, external: true } }; } const linked = termux && a.id === termuxRecord().id; if (!linked && !permission) throw new Error('문서에 접근하려면 파일 접근을 허용해 주세요.'); const f = doc(a.id), b = fs.readFileSync(f), t = putBlob(b); return { url: '/document/' + t, token: t, sha: sha(b), meta: (linked ? termuxRecord() : record(f)) }; }
+    case 'read': { if (selected.has(a.id)) { const s = selected.get(a.id), t = putBlob(s.bytes); return { url: '/document/' + t, token: t, sha: sha(s.bytes), meta: selectedRecord(a.id, s) }; } const linked = termux && a.id === termuxRecord().id; if (!linked && !permission) throw new Error('문서에 접근하려면 파일 접근을 허용해 주세요.'); const f = doc(a.id), b = fs.readFileSync(f), t = putBlob(b); return { url: '/document/' + t, token: t, sha: sha(b), meta: (linked ? termuxRecord() : record(f)) }; }
     case 'release': blobs.delete(a.token); return true;
     // Studio browser contract only. Native storage/security is tested separately.
     case 'fontList': return fontSnapshot();
@@ -209,11 +214,14 @@ function operation(op, a, events) {
       clipboard = { text: u.text, html: u.html, image: png }; return true;
     }
     case 'takeOpenRequests': {
-      const file = openQueue.pop() || null, skipped = openQueue.length;
-      for (const meta of openQueue.splice(0)) selected.delete(meta.id);
-      return {file, skipped};
+      const delivery = openQueue.pop(), skipped = openQueue.length;
+      openQueue.length = 0;
+      if (!delivery) return {file: null, skipped};
+      const {id, ...source} = delivery;
+      selected.set(id, source);
+      return {file: selectedRecord(id, source), skipped};
     }
-    case 'discardOpenSelection': return selected.delete(a.id);
+    case 'matchRecentSource': return false;
     case 'historyList': return { entries: [...history.values()].map(h => ({ ...h.meta })), unreadable: historyUnreadable };
     case 'beginHistory': {
       if (cfg.strict && stateUpload) throw new Error('기록을 저장하고 있어요. 잠시 기다려 주세요.');
@@ -240,7 +248,7 @@ function operation(op, a, events) {
       let key = 'name:' + format + ':' + fileName, entry = { fileName, sourceFormat: format, openedAt: Date.now(), reopenable: false };
       const file = docs.get(a.sourceId), picked = selected.get(a.sourceId);
       if (file) { key = 'path:' + file; entry = { ...entry, kind: 'path', path: file, reopenable: true }; }
-      else if (picked && recentPersistable) { key = 'uri:' + picked.name + ':' + sha(picked.bytes); entry = { ...entry, kind: 'uri', uri: key, bytes: picked.bytes, picked, reopenable: true }; }
+      else if (picked && recentPersistable) { key = 'uri:' + (picked.uri || picked.name + ':' + sha(picked.bytes)); entry = { ...entry, kind: 'uri', uri: key, bytes: picked.bytes, picked, reopenable: true }; }
       const id = sha(Buffer.from('recent\0' + key)); recents.delete(id); recents.set(id, { id, ...entry });
       while (recents.size > 30) recents.delete(recents.keys().next().value);
       return true;
@@ -255,7 +263,7 @@ function operation(op, a, events) {
       if (r.kind === 'uri') {
         if (revokedGrants.has(r.uri)) throw new Error('[NotAllowed] 이 파일의 접근 권한이 없어졌어요. 다시 선택해 주세요.');
         const id = 'saf:' + crypto.randomUUID(); selected.set(id, r.picked);
-        return { id, name: r.picked.name, folder: '선택한 파일', size: r.bytes.length, modified: 0, format: r.picked.format, mime: r.picked.mime, external: true };
+        return selectedRecord(id, r.picked);
       }
       throw new Error('[NotAllowed] 이 문서는 다시 선택해야 열 수 있어요.');
     }
@@ -451,8 +459,17 @@ http.createServer((req, res) => {
     if (q.get('revoke') === '1') for (const r of recents.values()) if (r.uri) revokedGrants.add(r.uri);
     return res.end('ok');
   }
-  if (url.pathname === '/__openrequest') {  // POST bytes + ?name= : a file another app opened with / shared to the app (content:// handed over by Android)
-    const chunks = []; req.on('data', c => chunks.push(c)); req.on('end', () => inSession(viewTag(), () => { const nameValue = url.searchParams.get('name'), bytes = Buffer.concat(chunks), id = 'saf:' + crypto.randomUUID(); selected.set(id, { name: nameValue, kind: 'document', bytes, format: ext(nameValue), mime: '' }); openQueue.push({ id, name: nameValue, folder: '선택한 파일', size: bytes.length, modified: 0, format: ext(nameValue), mime: '', external: true }); const tag=viewTag(); if(tag)push(tag,{kind:'event',name:'openRequest',data:true}); res.end('ok'); })); return;
+  if (url.pathname === '/__openrequest') { // POST bytes + ?name=&uri= : a document handed over by Android
+    const chunks = []; req.on('data', c => chunks.push(c));
+    req.on('end', () => inSession(viewTag(), () => {
+      const tag = viewTag(), name = url.searchParams.get('name'), bytes = Buffer.concat(chunks);
+      const uri = url.searchParams.get('uri') || 'content://preview/' + name;
+      const id = 'saf:' + sha(Buffer.from(tag + '\0' + uri));
+      openQueue.push({id, uri, name, kind: 'document', bytes, format: ext(name), mime: ''});
+      if (tag) push(tag, {kind: 'event', name: 'openRequest', data: true});
+      res.end('ok');
+    }));
+    return;
   }
   if (url.pathname === '/__log') { res.setHeader('content-type', 'application/json'); const only = url.searchParams.get('view'); return res.end(JSON.stringify({ ops: only == null ? opLog : opLog.filter(o => (o.view || '') === only), printed, clipboard: { text: clipboard.text, html: clipboard.html, imageBytes: clipboard.image ? clipboard.image.length : 0 }, historyIds: [...history.keys()], recentCount: recents.size, pendingHeld: held.length, ...(sessions.size ? { sessions: Object.fromEntries([...sessions].map(([t, v]) => [t, { drafts: [...v.drafts.values()].map(({ bytes, ...d }) => d), blobs: v.blobs.size, uploadOpen: !!v.upload, draftUploadOpen: !!v.draftUpload }])) } : {}) })); }
   if (url.pathname === '/__logclear') { opLog = []; printed.length = 0; return res.end('ok'); }

@@ -34,12 +34,16 @@ test('document state excludes native handles and reports just name, dirty, encry
   assert.deepEqual(tabs.documentState({hasDocument: false}), {title: '', dirty: false, encrypted: false, ready: false});
 });
 
-test('all three Studio commands decline native routing synchronously even before the split handshake', () => {
+test('new and open stay in place; recent delegates only the same-source check', async () => {
   const calls = [];
   const global = {
-    OfflineNative: {workspaceEnabled: () => true, postMessage: message => calls.push(message)},
+    OfflineNative: {workspaceEnabled: () => true, postMessage: message => {
+      const call = JSON.parse(message);
+      calls.push(call);
+      global.NativeReply(call.id, {ok: true, data: call.args.id === 'already-open'});
+    }},
     document: {readyState: 'loading', addEventListener() {}},
-    navigator: {},
+    navigator: {}, setTimeout, clearTimeout,
     HTMLInputElement: class { click() {} },
   };
   global.window = global;
@@ -49,8 +53,48 @@ test('all three Studio commands decline native routing synchronously even before
   assert.equal(host.workspace.enabled, true);
   assert.equal(host.workspace.newDocument(), false);
   assert.equal(host.workspace.openDocument(), false);
-  assert.equal(host.workspace.openRecent('example'), false);
-  assert.deepEqual(calls, []);
+  assert.equal(await host.workspace.openRecent('already-open'), true);
+  assert.equal(await host.workspace.openRecent('other-document'), false);
+  assert.deepEqual(calls.map(({op, args}) => [op, args.id]), [
+    ['matchRecentSource', 'already-open'], ['matchRecentSource', 'other-document'],
+  ]);
+});
+
+test('incoming duplicate by URI or handle skips the Studio consumer and keeps the editable handle', async () => {
+  const notice = {}, original = {id: 'saf:opened', uriKey: 'first-uri', name: 'source.hwp'};
+  const ops = [];
+  const global = {
+    OfflineNative: {postMessage: message => {
+      const {id, op} = JSON.parse(message);
+      ops.push(op);
+      const data = op === 'recentOpen' ? original : {file: null, skipped: 0};
+      global.NativeReply(id, {ok: true, data});
+    }},
+    document: {
+      readyState: 'loading', addEventListener() {}, querySelector() { return null; },
+      getElementById: () => notice, documentElement: {classList: {contains: () => false}},
+      createElement: () => ({addEventListener() {}}), body: {append() {}},
+    },
+    navigator: {}, setTimeout, clearTimeout,
+    HTMLInputElement: class { click() {} },
+  };
+  global.window = global;
+  runInNewContext(read('studio-host.js'), global);
+  const host = global.AndroidStudioHost;
+  const handle = await host.recent.open('source');
+  const state = {hasDocument: true, fileHandle: handle, dirty: true};
+  let launches = 0;
+  global.launchQueue.setConsumer(() => { launches++; });
+  await host.onReady({android: {getState: () => state}});
+  await host.launch({...original, id: 'saf:other-handle'});
+  await host.launch({...original, uriKey: 'aliased-uri'});
+  assert.equal(launches, 0);
+  assert.equal(notice.textContent, '이미 열려 있는 문서예요.');
+  assert.equal(state.fileHandle, handle);
+  assert.equal(state.dirty, true);
+  assert.equal(ops.includes('read'), false);
+  await host.launch({...original, id: 'saf:other-document', uriKey: 'other-uri'});
+  assert.equal(launches, 1);
 });
 
 test('DOM uses text nodes and the bridge derives authority from the originating pane', () => {
@@ -295,9 +339,9 @@ for (const capability of ['absent', 'false']) {
 withWorkspace('a failed split handshake keeps in-place commands available', {workspace: false, capability: 'true'}, async (native, view) => {
   await until(async () => (await view.page.textContent('#sb-message')).includes('화면 나누기 기능'), 'split error notice');
   assert.equal(await view.strip().count(), 0);
-  assert.deepEqual(await view.page.evaluate(() => {
+  assert.deepEqual(await view.page.evaluate(async () => {
     const host = AndroidStudioHost.workspace;
-    return [host.newDocument(), host.openDocument(), host.openRecent('id')];
+    return [host.newDocument(), host.openDocument(), await host.openRecent('id')];
   }), [false, false, false]);
   assert.equal(native.ops('workspaceReady').length, 1);
 });

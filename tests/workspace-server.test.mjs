@@ -205,10 +205,31 @@ test('only splitting creates another pane and delivered files coalesce per owner
   assert.equal(delivery.file.name, 'last.hwp');
   assert.equal((await call(A, 'read', {id: delivery.file.id})).ok, false);
   assert.equal((await call(right, 'read', {id: delivery.file.id})).ok, true);
-  await call(right, 'discardOpenSelection', {id: delivery.file.id});
-  assert.equal((await call(right, 'read', {id: delivery.file.id})).ok, false);
   await call(A, 'workspaceFocus');
   await call(A, 'workspaceSplit', {enabled: false});
   assert.equal((await ctl('/__workspace')).pendingCloseTokens, 1);
   await ctl('/__workspace?disable=1');
+});
+
+test('consecutive delivery of the same SAF URI preserves the source handle for Save As', async () => {
+  const bytes = fs.readFileSync(path.join(here, 'fixtures/blank.hwp'));
+  const uri = encodeURIComponent('content://provider/document/same-file');
+  const deliver = name => ctl(`/__openrequest?view=${A}&uri=${uri}&name=${name}`, bytes);
+  await deliver('same.hwp');
+  const first = (await call(A, 'takeOpenRequests')).data.file;
+  await deliver('first.hwp');
+  await deliver('last.hwp');
+  const repeated = (await call(A, 'takeOpenRequests')).data;
+  assert.equal(repeated.file.id, first.id);
+  assert.equal(repeated.file.uriKey, first.uriKey);
+  assert.equal(repeated.file.name, 'last.hwp');
+  assert.equal(repeated.skipped, 1);
+  assert.equal((await call(A, 'read', {id: first.id})).ok, true);
+  assert.deepEqual((await call(A, 'takeOpenRequests')).data, {file: null, skipped: 0});
+  const target = path.join(volume, 'Documents/delivered-copy.hwp');
+  const begin = await call(A, 'beginSave', {id: first.id, target, studio: true, format: 'hwp', length: bytes.length});
+  assert.equal(begin.ok, true);
+  assert.equal((await call(A, 'saveChunk', {token: begin.data, seq: 0, base64: bytes.toString('base64')})).ok, true);
+  assert.equal((await call(A, 'finishSave', {token: begin.data})).ok, true);
+  assert.deepEqual(fs.readFileSync(target), bytes);
 });

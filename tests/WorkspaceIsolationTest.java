@@ -138,8 +138,9 @@ public class WorkspaceIsolationTest {
         s.draftStoreFor(A).delete(key);rejected(()->s.draftStoreFor(A).info(key),"A's draft deleted");
         yes(Arrays.equals(s.draftStoreFor(B).read(key),other),"discarding in A never deletes B's draft");
         for(int i=0;i<DraftStore.MAX_DRAFTS;i++)s.draftStoreFor(A).write(DraftStore.key("doc-"+i),info("d"+i+".hwp","hwp"),hwp);
-        rejected(()->s.draftStoreFor(A).write(DraftStore.key("overflow"),info("overflow.hwp","hwp"),hwp),"A cannot exceed its own quota");
-        yes(s.draftStoreFor(A).list().size()==DraftStore.MAX_DRAFTS&&Arrays.equals(s.draftStoreFor(A).read(DraftStore.key("doc-0")),hwp),"A's quota preserves prior drafts");
+        String extra=DraftStore.key("next-document");
+        s.draftStoreFor(A).write(extra,info("next.hwp","hwp"),hwp);
+        yes(s.draftStoreFor(A).list().size()==DraftStore.MAX_DRAFTS&&Arrays.equals(s.draftStoreFor(A).read(extra),hwp),"A's quota trims older drafts to keep the next save");
         yes(s.draftStoreFor(B).list().size()==1&&Arrays.equals(s.draftStoreFor(B).read(key),other),"A's quota cannot evict B's active draft");
         for(int i=0;i<6;i++)s.draftStoreFor(A).delete(DraftStore.key("doc-"+i));
         // A new process (new WorkspaceServices over the same files) reopens the same namespace by UUID only.
@@ -325,7 +326,7 @@ public class WorkspaceIsolationTest {
         // A pane has exactly one initial navigation and destroys its WebView only on disposal.
         yes(count(t,"web.destroy()")==1&&method(t,"private void dispose(boolean confirmedClose)").contains("web.destroy()"),"WebView destroyed only by session disposal");
         yes(count(t,"loadUrl(")==1&&method(t,"private void load()").contains("loadUrl("),"single initial navigation per session");
-        yes(!method(t,"private void layoutWorkspace()").contains("destroy")&&!method(t,"private void layoutWorkspace()").contains("loadUrl"),"layout keeps an existing pane attached without destroying or reloading it");
+        yes(!method(t,"private void layoutWorkspace(String").contains("destroy")&&!method(t,"private void layoutWorkspace(String").contains("loadUrl"),"layout keeps an existing pane attached without destroying or reloading it");
         // Pause/resume reach both sessions.
         String pause=method(t,"protected void onPause()");
         yes(pause.contains("for(EditorSession editor:editors.values())")&&pause.contains("event(\"pause\"")&&!pause.contains("editor.visible"),"onPause flushes recovery in every session");
@@ -334,7 +335,7 @@ public class WorkspaceIsolationTest {
         for(int at=renderer.indexOf("finish()");at>=0;at=renderer.indexOf("finish()",at+1)){String ctx=renderer.substring(Math.max(0,at-60),at);yes(ctx.contains("legacyTests")||ctx.contains("editors.isEmpty()"),"rendererGone finish() only when legacy or no tabs remain");}
         yes(method(t,"public boolean onRenderProcessGone(").contains("rendererGone(EditorSession.this)")&&!method(t,"public boolean onRenderProcessGone(").contains("finish()"),"renderer loss handled per session");
         String removeConfirmed=method(t,"private void removeConfirmed(");
-        yes(removeConfirmed.indexOf("if(workspace.isEmpty())")<removeConfirmed.indexOf("finish()")&&removeConfirmed.contains("editor.dispose(true)"),"consented close finishes only after the last pane is removed");
+        yes(removeConfirmed.indexOf("if(recoveryId==null&&workspace.isEmpty())")<removeConfirmed.indexOf("finish()")&&removeConfirmed.contains("editor.dispose(true)"),"consented close finishes only after the last pane is removed");
         int exitAt=t.indexOf("if(op.equals(\"exit\"))");String exit=t.substring(exitAt,t.indexOf("\n",exitAt));
         yes(exit.contains("requestClose(EditorSession.this,null)")&&!exit.contains("removeConfirmed(")&&!exit.contains("dispose("),"exit only asks for a guarded close of its originating session; never removes directly");
         // Cache sweep once per Activity workspace startup, never from session/new-tab code.
@@ -350,7 +351,7 @@ public class WorkspaceIsolationTest {
         int lock=save.indexOf("synchronized(FileStore.class)");yes(lock>=0&&save.indexOf(".backup(")>lock&&save.indexOf("store.write(")>lock,"finishSave backup+write under one FileStore.class lock");
         // Close: only the target session may answer; a stale-dirty model flag is never used to skip confirmation.
         String ops=method(t,"private void workspaceOperation(");
-        yes(ops.contains("consumeClose(origin.sessionId")&&ops.contains("target.equals(origin.tabId)"),"close result bound to origin session and tab");
+        yes(ops.contains("consumeCloseToken(origin,token)"),"close result bound to origin session and tab");
         yes(!method(t,"private void requestClose(").contains(".dirty"),"requestClose never consults cached dirty metadata");
         closeFixChecks(t);
     }
@@ -471,25 +472,37 @@ public class WorkspaceIsolationTest {
     // ---- SOURCE checks for the close/lazy/recovery-ownership fixes (text patterns, not runtime proof) ----------
     static void closeFixChecks(String t){
         String ops=method(t,"private void workspaceOperation("), close=method(t,"private void requestClose(");
-        yes(ops.indexOf("consumeClose(origin.sessionId,token)")<ops.indexOf("removeConfirmed(origin)")&&ops.contains("target.equals(origin.tabId)")&&ops.contains("token.equals(origin.pendingCloseToken)"),"only the live target's one-shot token can authorize close");
+        String consume=method(t,"private boolean consumeCloseToken("),matches=method(t,"private boolean matchesCloseToken(");
+        yes(ops.contains("if(consumeCloseToken(origin,token))")&&consume.contains("target.tabId.equals(requests.consumeClose(target.sessionId,token))")
+            &&matches.contains("closingEditor==target&&isLive(target)&&token.equals(target.pendingCloseToken)"),"only the live target's one-shot token can authorize close");
         yes(ops.contains("else endClose(origin)")&&ops.contains("workspace.otherId(workspace.activeId())"),"cancel leaves both panes; split-off closes the other pane");
-        yes(close.contains("target.io.execute(")&&close.contains("recoveryNames(target.tabId)")&&close.contains("recoveryNotice(names)")&&close.contains("focusCancel(dialog)")&&close.contains("setNegativeButton(\"취소\""),"recovery notice checks on the owner IO thread and defaults to cancel");
+        yes(close.contains("target.io.execute(")&&close.contains("recoveryNames(target.tabId,false)")&&close.contains("recoveryNotice(names)")&&close.contains("focusCancel(dialog)")&&close.contains("setNegativeButton(\"취소\""),"recovery notice checks on the owner IO thread and defaults to cancel");
         yes(!close.contains(".dirty")&&!close.contains(".ready")&&!close.contains("new EditorSession"),"closing consults Studio without relying on cached state or opening a new editor");
         String prompt=method(t,"private void requestStudioClose(");
         yes(prompt.contains("if(document.querySelector('dialog[open], .modal-overlay'))return 'dialog'")&&prompt.contains("core.confirmClose()")&&prompt.contains("AndroidWorkspaceCloseRequest(token)"),"script checks existing dialogs, then asks Studio");
         String show=method(t,"private void showNativeClose(");
         yes(show.contains("setNegativeButton(\"취소\"")&&show.contains("focusCancel(dialog)")&&show.contains("removeConfirmed(target)")&&show.contains("복구 자료가 지워져요"),"native fallback defaults to cancel and explains recovery deletion");
-        yes(show.indexOf("requests.consumeClose(target.sessionId,token)")<show.indexOf("dialog.show()"),"JS token revoked before fallback");
+        yes(show.contains("if(!consumeCloseToken(target,token))return;")&&show.indexOf("consumeCloseToken(target,token)")<show.indexOf("dialog.show()"),"JS token revoked before fallback");
         yes(show.contains("!activityResumed")&&show.contains("nativeDialogs.isEmpty()"),"fallback waits for resumed Activity and no other dialog");
         String offer=method(t,"private void offerNativeClose(");
-        yes(offer.contains("dialog[open], .modal-overlay")&&offer.contains("postDelayed(unresponsive,2500)")&&offer.contains("isPendingClose(target.sessionId,token)")&&t.contains("CLOSE_FALLBACK_MS=15_000"),"fallback probes dialogs and honours TTL");
+        yes(offer.contains("dialog[open], .modal-overlay")&&offer.contains("postDelayed(unresponsive,2500)")&&offer.contains("checkCloseToken(target,token)")&&t.contains("CLOSE_FALLBACK_MS=15_000"),"fallback probes dialogs and honours TTL");
+        String check=method(t,"private boolean checkCloseToken(");
+        yes(check.contains("isPendingClose(target.sessionId,token)")&&check.contains("expireClose(target)")
+            &&consume.contains("expireClose(target)")&&show.contains("checkCloseToken(target,token)")
+            &&method(t,"private void expireClose(").contains("endClose(target)"),"expired response and fallback paths both release the current close");
+        String recover=method(t,"private void layoutOpenedRecovery(");
+        yes(recover.contains("workspace.isEmpty()")&&recover.contains("workspace.createFirst(uuid)")&&recover.contains("closeHandler.post(this::showWaitingRecovery)"),"failed pending pane creation provides a blank pane and reopens the native list");
         String back=method(t,"public void onBackPressed()");
         yes(back.contains("requestClose(active,null)")&&back.contains("postDelayed(close,2500)")&&!back.contains("removeConfirmed(")&&!back.contains("dispose("),"Back goes through guarded close");
-        String startup=method(t,"private void completeStartup("), layout=method(t,"private void layoutWorkspace()");
+        String startup=method(t,"private void completeStartup("), layout=method(t,"private void layoutWorkspace(String");
         yes(startup.indexOf("WorkspaceModel.recover(previous,recoverableIds,recoveryKnown)")<startup.indexOf("layoutWorkspace()")&&startup.contains("if(workspace.isEmpty())workspace.createFirst("),"recoverable owners selected before creating panes");
-        yes(layout.contains("workspace.visibleIds()")&&layout.contains("if(!editors.containsKey(id))try{retainEditor(new EditorSession(id))")&&!layout.contains("pendingIds"),"layout starts only visible runtimes");
+        yes(layout.contains("workspace.visibleIds()")&&layout.contains("if(!editors.containsKey(id))try{")&&layout.contains("new EditorSession(id)")&&!layout.contains("pendingIds"),"layout starts only visible runtimes");
         String incoming=method(t,"private void incoming(Intent intent)");
         yes(incoming.contains("EditorSession owner=activeEditor()")&&incoming.contains("owner.handleIncoming(intent)")&&!incoming.contains("new EditorSession")&&incoming.contains("deferredIncoming=intent"),"incoming replaces only the active pane and keeps the newest deferred delivery");
+        String delivery=method(t,"private void takeOpenRequests(long");
+        yes(delivery.contains("pendingOpen=null")&&delivery.indexOf("matchOpenSource(this,uriKey,\"\"")<delivery.indexOf("registerSelection(document")
+            &&delivery.contains("matchOpenSource(this,uriKey,id")&&!t.contains("selectedFiles.remove(")&&!t.contains("discardOpenSelection"),
+            "delivery consumes the request, matches open sources before dispatch and leaves source handles live");
         String list=method(t,"private void showWaitingRecovery()");
         yes(list.contains("openWaitingRecovery(ids.get(selected[0]))")&&method(t,"private void openWaitingRecovery(").contains("requestClose(activeEditor(),id)")&&list.contains("confirmDiscardWaiting(ids)")&&list.contains("setNegativeButton(\"나중에\""),"pending recovery opens through guarded close and can be deferred");
         String erase=method(t,"private void discardWaiting(");

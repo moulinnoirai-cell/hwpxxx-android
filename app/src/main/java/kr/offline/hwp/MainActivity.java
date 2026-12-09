@@ -21,13 +21,14 @@ import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import org.json.*;
 
 /** One Activity owns isolated document runtimes and at most two attached panes. */
 public class MainActivity extends Activity {
     private static final String ORIGIN="https://appassets.androidplatform.net";
     /** Operations that never touch shared storage: status, in-memory buffers, the user-selected Termux tree and app-private recovery drafts. */
-    private static final Set<String> UNGATED=new HashSet<>(Arrays.asList("status","release","abortSave","abortPdf","disconnectFolder","scan","read","saveChunk","beginDraft","finishDraft","abortDraft","listDrafts","readDraft","discardDraft","newDocument","fontList","fontRead","fontDelete","clipboardRead","clipboardWrite","beginPdfPage","finishPdfPage","finishPdf","beginClipboardImage","finishClipboardImage","takeOpenRequests","discardOpenSelection","historyList","beginHistory","finishHistory","readHistory","deleteHistory","clearHistory","recentList","recentAdd","recentOpen","recentRemove","recentClear"));
+    private static final Set<String> UNGATED=new HashSet<>(Arrays.asList("status","release","abortSave","abortPdf","disconnectFolder","scan","read","saveChunk","beginDraft","finishDraft","abortDraft","listDrafts","readDraft","discardDraft","newDocument","fontList","fontRead","fontDelete","clipboardRead","clipboardWrite","beginPdfPage","finishPdfPage","finishPdf","beginClipboardImage","finishClipboardImage","historyList","beginHistory","finishHistory","readHistory","deleteHistory","clearHistory","recentList","recentAdd","recentOpen","recentRemove","recentClear"));
     private static final java.util.regex.Pattern OVERSIZE_ID=java.util.regex.Pattern.compile("^\\{\"id\":(\\d+)");
     private static JSONObject obj(Object...v)throws JSONException {JSONObject o=new JSONObject();for(int i=0;i<v.length;i+=2)o.put((String)v[i],v[i+1]);return o;}
     /** Window colour behind the WebView; matches the light and dark page backgrounds. */
@@ -114,8 +115,14 @@ public class MainActivity extends Activity {
             }
             workspaceIo.execute(()->{
                 String warning=null;List<String> recoverable=Collections.emptyList();boolean known=false;
-                if(canMigrate)try{services.migrateLegacyDraftsTo(legacyOwner);}catch(IOException preserved){warning="이전 복구 자료를 모두 옮기지 못했어요. 원본 복구 자료는 보존했어요.";}
+                boolean prepared=canMigrate;
+                if(canMigrate)try{services.prepareLegacyOwner(legacyOwner);}catch(IOException preserved){prepared=false;warning="이전 복구 자료를 모두 옮기지 못했어요. 원본 복구 자료는 보존했어요.";}
                 if(!legacyTests)try{recoverable=services.recoverableTabIds();known=true;}catch(IOException preserved){warning="일부 복구 자료를 확인하지 못했어요. 기존 자료는 보존했어요.";}
+                if(prepared){
+                    List<String> pending=WorkspaceModel.recover(previousLayout,recoverable,known).pendingIds();
+                    try{services.migrateLegacyDraftsTo(legacyOwner,pending);}
+                    catch(IOException preserved){warning="이전 복구 자료를 정리하거나 옮기지 못했어요. 원본 복구 자료는 보존했어요.";}
+                }
                 final String recoveryWarning=warning;final List<String> recoverableIds=recoverable;final boolean recoveryKnown=known;
                 if(!legacyTests)runOnUiThread(()->completeStartup(previousLayout,recoverableIds,recoveryKnown,recoveryWarning));
                 sweepPdfCache();ClipboardImageProvider.sweep(MainActivity.this);
@@ -143,9 +150,13 @@ public class MainActivity extends Activity {
             if(delivery!=null)incoming(delivery);
         }catch(Exception|OutOfMemoryError error){new AlertDialog.Builder(this).setMessage("편집기를 열지 못했어요. 복구 자료는 보존했어요.").setPositiveButton("닫기",(d,w)->finish()).show();}
     }
-    private void retainEditor(EditorSession editor){
+    private void retainEditor(EditorSession editor){retainEditor(editor,false);}
+    private void retainEditor(EditorSession editor,boolean retryLegacy){
         editors.put(editor.tabId,editor);
-        try{if(!migrationPending)editor.load();}catch(RuntimeException|OutOfMemoryError error){editors.remove(editor.tabId,editor);editor.dispose();throw error;}
+        try{
+            if(retryLegacy)editor.retryLegacyRecovery();
+            if(!migrationPending)editor.load();
+        }catch(RuntimeException|OutOfMemoryError error){editors.remove(editor.tabId,editor);editor.dispose();throw error;}
     }
     private boolean isLive(EditorSession editor){return !activityDestroyed&&!editor.destroyed&&editors.get(editor.tabId)==editor;}
     private List<File> refreshRoots()throws IOException {
@@ -182,11 +193,14 @@ public class MainActivity extends Activity {
     }
     private void broadcastEvent(String name,Object data){runOnUiThread(()->{for(EditorSession editor:editors.values())editor.event(name,data);});}
     /** Keep the neighbouring WebView attached throughout pane changes. */
-    private void layoutWorkspace(){
+    private void layoutWorkspace(){layoutWorkspace(null);}
+    private void layoutWorkspace(String openedRecoveryId){
         arrangingPanes=true;
         try{
             List<String> wanted=workspace.visibleIds();
-            for(String id:wanted)if(!editors.containsKey(id))try{retainEditor(new EditorSession(id));}catch(Exception|OutOfMemoryError unavailable){
+            for(String id:wanted)if(!editors.containsKey(id))try{
+                retainEditor(new EditorSession(id),id.equals(openedRecoveryId));
+            }catch(Exception|OutOfMemoryError unavailable){
                 workspace.deferUnavailable(id);
                 toast("문서를 열지 못했어요. 복구 자료는 보존했어요. 대기 복구 문서에서 다시 열거나 앱을 다시 열어 주세요.");
             }
@@ -207,6 +221,29 @@ public class MainActivity extends Activity {
     private void focusSession(EditorSession editor){
         if(arrangingPanes||closingEditor!=null||!isLive(editor)||!editor.visible||workspace==null||editor.tabId.equals(workspace.activeId()))return;
         workspace.setActive(editor.tabId);if(editor.web!=null&&!editor.web.hasFocus())editor.web.requestFocus();changed();
+    }
+    /** Ask both live WebViews for their current source. The handle can change even when title and dirty state stay the same. */
+    private void matchOpenSource(EditorSession origin,String uriKey,String id,Consumer<Boolean> result){
+        if(!isLive(origin))return;
+        List<EditorSession> panes=new ArrayList<>();
+        for(EditorSession editor:editors.values())if(isLive(editor)&&editor.visible&&editor.web!=null)panes.add(editor);
+        if(panes.isEmpty()){result.accept(false);return;}
+        String script="!!(window.AndroidStudioHost&&window.AndroidStudioHost.matchesOpenSource&&window.AndroidStudioHost.matchesOpenSource("
+            +JSONObject.quote(uriKey)+","+JSONObject.quote(id)+"))";
+        boolean[] completed={false};
+        Runnable timeout=()->{if(!completed[0]){completed[0]=true;result.accept(false);}};
+        closeHandler.postDelayed(timeout,1000);
+        int[] remaining={panes.size()};
+        for(EditorSession editor:panes){
+            ValueCallback<String> answer=value->{
+                if(completed[0]||!isLive(origin))return;
+                if("true".equals(value)&&isLive(editor)&&editor.visible){
+                    completed[0]=true;closeHandler.removeCallbacks(timeout);
+                    focusSession(editor);toast("이미 열려 있는 문서예요.");result.accept(true);
+                }else if(--remaining[0]==0){closeHandler.removeCallbacks(timeout);timeout.run();}
+            };
+            try{editor.web.evaluateJavascript(script,answer);}catch(RuntimeException unavailable){answer.onReceiveValue(null);}
+        }
     }
     private void splitWithNewEditor(EditorSession origin)throws Exception {
         UUID uuid=UUID.randomUUID();EditorSession editor=new EditorSession(uuid.toString());
@@ -238,9 +275,7 @@ public class MainActivity extends Activity {
                 case "workspaceCloseResult": {
                     String token=args.optString("token","");
                     if(args.optBoolean("unavailable",false)){offerNativeClose(origin,token);break;}
-                    String target=requests.consumeClose(origin.sessionId,token);
-                    if(target!=null&&target.equals(origin.tabId)&&token.equals(origin.pendingCloseToken)){
-                        origin.pendingCloseToken=null;
+                    if(consumeCloseToken(origin,token)){
                         if(args.optBoolean("allow",false))removeConfirmed(origin);
                         else endClose(origin);
                     }
@@ -261,7 +296,7 @@ public class MainActivity extends Activity {
         // Ask about all existing recovery before asking Studio to save or discard the current document.
         // A later cancellation must not follow Studio's deletion of the current draft.
         try{target.io.execute(()->{
-            List<String> names=recoveryNames(target.tabId);
+            List<String> names=recoveryNames(target.tabId,false);
             runOnUiThread(()->{
                 if(!isLive(target)||closingEditor!=target)return;
                 if(names!=null&&names.isEmpty()){requestStudioClose(target);return;}
@@ -287,23 +322,21 @@ public class MainActivity extends Activity {
             +"var core=window.rhwpStudio&&window.rhwpStudio.android;if(core&&typeof core.confirmClose==='function'){Promise.resolve().then(function(){return core.confirmClose();}).then(function(allow){answer(allow,false);},function(){answer(false,true);});return 'core';}"
             +"}catch(error){}return 'unavailable';})()";
         try{target.web.evaluateJavascript(script,value->{
-            if("\"dialog\"".equals(value)){if(isLive(target)&&requests.consumeClose(target.sessionId,token)!=null){endClose(target);showCloseError(new IOException(CLOSE_BUSY));}}
+            if(!checkCloseToken(target,token))return;
+            if("\"dialog\"".equals(value)){if(consumeCloseToken(target,token)){endClose(target);showCloseError(new IOException(CLOSE_BUSY));}}
             else if(!"\"workspace\"".equals(value)&&!"\"core\"".equals(value))offerNativeClose(target,token);
         });}
         catch(RuntimeException unavailable){offerNativeClose(target,token);}
     }
     /** Probe before fallback: a responsive Core/host dialog must never acquire a stacked native close prompt. */
     private void offerNativeClose(EditorSession target,String token){
-        if(!isLive(target)||!token.equals(target.pendingCloseToken))return;
-        if(!requests.isPendingClose(target.sessionId,token)){
-            endClose(target);showCloseError(new IOException("닫기 확인 시간이 지났어요. 확인 대화상자를 마친 뒤 다시 닫아 주세요."));return;
-        }
+        if(!checkCloseToken(target,token))return;
         if(!activityResumed||!target.nativeDialogs.isEmpty()){closeHandler.postDelayed(()->offerNativeClose(target,token),CLOSE_FALLBACK_MS);return;}
         final long probe=++target.closeProbe;
-        Runnable unresponsive=()->{if(isLive(target)&&target.closeProbe==probe){if(activityResumed)showNativeClose(target,token);else closeHandler.postDelayed(()->offerNativeClose(target,token),CLOSE_FALLBACK_MS);}};
+        Runnable unresponsive=()->{if(target.closeProbe==probe&&checkCloseToken(target,token)){if(activityResumed)showNativeClose(target,token);else closeHandler.postDelayed(()->offerNativeClose(target,token),CLOSE_FALLBACK_MS);}};
         closeHandler.postDelayed(unresponsive,2500);
         try{target.web.evaluateJavascript("(function(){return document.querySelector('dialog[open], .modal-overlay')?'dialog':'clear';})()",value->{
-            if(!isLive(target)||target.closeProbe!=probe||!token.equals(target.pendingCloseToken))return;
+            if(target.closeProbe!=probe||!checkCloseToken(target,token))return;
             target.closeProbe++;
             if("\"dialog\"".equals(value))closeHandler.postDelayed(()->offerNativeClose(target,token),CLOSE_FALLBACK_MS);
             else showNativeClose(target,token);
@@ -311,10 +344,11 @@ public class MainActivity extends Activity {
     }
     /** No cached ready/dirty flag authorizes this close: the user gives fresh, explicit consent for the same instance. */
     private void showNativeClose(EditorSession target,String token){
-        if(!isLive(target)||!token.equals(target.pendingCloseToken)||!requests.isPendingClose(target.sessionId,token))return;
+        if(!checkCloseToken(target,token))return;
         if(!activityResumed){closeHandler.postDelayed(()->offerNativeClose(target,token),CLOSE_FALLBACK_MS);return;}
         if(!target.nativeDialogs.isEmpty()){closeHandler.postDelayed(()->offerNativeClose(target,token),CLOSE_FALLBACK_MS);return;}
-        requests.consumeClose(target.sessionId,token);target.pendingCloseToken=null;target.closeFallbackRequired=true;target.closeProbe++;
+        if(!consumeCloseToken(target,token))return;
+        target.closeFallbackRequired=true;target.closeProbe++;
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("문서 닫기")
             .setMessage("편집기의 응답을 확인하지 못했어요. 문서를 닫으면 저장하지 않은 변경사항과 이 칸의 복구 자료가 지워져요. 문서를 닫을까요?")
             .setNegativeButton("취소",(d,w)->endClose(target))
@@ -323,6 +357,23 @@ public class MainActivity extends Activity {
         dialog.setOnCancelListener(d->endClose(target));
         dialog.setOnDismissListener(d->target.nativeDialogs.remove(dialog));
         focusCancel(dialog);dialog.show();
+    }
+    private boolean checkCloseToken(EditorSession target,String token){
+        if(!matchesCloseToken(target,token))return false;
+        if(requests.isPendingClose(target.sessionId,token))return true;
+        expireClose(target);return false;
+    }
+    private boolean consumeCloseToken(EditorSession target,String token){
+        if(!matchesCloseToken(target,token))return false;
+        if(!target.tabId.equals(requests.consumeClose(target.sessionId,token))){expireClose(target);return false;}
+        target.pendingCloseToken=null;return true;
+    }
+    private boolean matchesCloseToken(EditorSession target,String token){
+        return closingEditor==target&&isLive(target)&&token.equals(target.pendingCloseToken);
+    }
+    private void expireClose(EditorSession target){
+        endClose(target);
+        toast("닫기 확인 시간이 지났어요. 확인 대화상자를 마친 뒤 다시 닫아 주세요.");
     }
     private static void focusCancel(AlertDialog dialog){
         dialog.setOnShowListener(d->{dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setFocusableInTouchMode(true);dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus();});
@@ -341,10 +392,11 @@ public class MainActivity extends Activity {
             endClose(editor);toast("대기 복구 문서를 다시 확인해 주세요.");return;
         }
         closingEditor=null;editors.remove(editor.tabId);editor.dispose(true);
-        if(workspace.isEmpty()){persistWorkspace();finish();return;}
-        layoutWorkspace();changed();
+        if(recoveryId==null&&workspace.isEmpty()){persistWorkspace();finish();return;}
+        if(recoveryId==null){layoutWorkspace();changed();}
+        else layoutOpenedRecovery(recoveryId);
     }
-    private List<String> recoveryNames(String tabId){try{return services.tabRecoveryNames(tabId);}catch(IOException|RuntimeException unreadable){return null;}}
+    private List<String> recoveryNames(String tabId,boolean keepExpired){try{return keepExpired?services.tabRecoveryNames(tabId,true):services.tabRecoveryNames(tabId);}catch(IOException|RuntimeException unreadable){return null;}}
     static String recoveryNotice(List<String> names){
         if(names==null)return "이 칸의 복구 자료도 함께 지워져요.";
         if(names.isEmpty())return "";
@@ -371,7 +423,7 @@ public class MainActivity extends Activity {
         workspaceIo.execute(()->{
             String[] labels=new String[ids.size()];
             for(int i=0;i<ids.size();i++){
-                List<String> names=recoveryNames(ids.get(i));
+                List<String> names=recoveryNames(ids.get(i),true);
                 String name=names==null||names.isEmpty()?"":WorkspaceModel.sanitize(names.get(0));
                 labels[i]=name.isEmpty()?"복구 문서 "+(i+1):name+(names.size()>1?" 외 "+(names.size()-1)+"개":"");
             }
@@ -395,12 +447,22 @@ public class MainActivity extends Activity {
         });
     }
     private void openWaitingRecovery(String id){
-        if(workspace.openPendingInEmptyWorkspace(id)){
-            layoutWorkspace();changed();
-            if(workspace.isEmpty())closeHandler.post(this::showWaitingRecovery);
-            return;
-        }
+        if(workspace.openPendingInEmptyWorkspace(id)){layoutOpenedRecovery(id);return;}
         try{requestClose(activeEditor(),id);}catch(IOException error){showCloseError(error);}
+    }
+    private void layoutOpenedRecovery(String recoveryId){
+        layoutWorkspace(recoveryId);
+        if(workspace.isEmpty()){
+            try{
+                UUID uuid=UUID.randomUUID();
+                EditorSession blank=new EditorSession(uuid.toString());
+                workspace.createFirst(uuid);
+                try{retainEditor(blank);}catch(RuntimeException|OutOfMemoryError error){workspace.removeConfirmed(blank.tabId);throw error;}
+                layoutWorkspace();
+            }catch(Exception|OutOfMemoryError unavailable){toast("빈 새 문서도 열지 못했어요.");}
+            closeHandler.post(this::showWaitingRecovery);
+        }
+        changed();
     }
     private void trackRecoveryDialog(AlertDialog dialog){
         waitingRecoveryDialog=dialog;
@@ -523,10 +585,10 @@ public class MainActivity extends Activity {
     /** Unsaved documents receive native-issued identities; they can only create a new file. */
     private final NativeHandleRegistry<String> newDocuments=new NativeHandleRegistry<>("new:");
     private final class SelectedFile {Uri uri;String name,format,mime,sha;long size;List<String> candidates=Collections.emptyList();}
-    /** Temporary SAF selections are opaque and read-only; no content URI crosses the bridge. */
+    /** SAF source handles are opaque and read-only; no content URI crosses the bridge. */
     private final NativeHandleRegistry<SelectedFile> selectedFiles=new NativeHandleRegistry<>("saf:");
-    /** Editor IO thread owns the pending selection and keeps the newest delivery. */
-    private JSONObject pendingOpen;
+    /** Editor IO thread owns the newest undelivered URI. Document handles have session lifetime. */
+    private Uri pendingOpen;
     private int skippedOpenRequests;
     private final Map<String,byte[]> blobs=new ConcurrentHashMap<>();
     private final Map<String,Long> blobTimes=new ConcurrentHashMap<>();
@@ -597,6 +659,17 @@ public class MainActivity extends Activity {
         AlertDialog dialog=builder.create();nativeDialogs.add(dialog);dialog.setOnDismissListener(ignored->nativeDialogs.remove(dialog));dialog.show();
     }
     // The print UI covers the Activity while its adapter still requests pages from this WebView.
+    private void retryLegacyRecovery(){
+        io.execute(()->{
+            if(destroyed)return;
+            try{services.retryLegacyForOpenedTab(tabId);}
+            catch(IOException preserved){
+                runOnUiThread(()->{
+                    if(isLive(this)){sessionStartupWarning="이전 복구 자료를 옮기지 못했어요. 원본은 보존했어요.";showStartupWarnings();}
+                });
+            }
+        });
+    }
     private void pauseWebUnlessPrinting(){if(web!=null&&printAdapter==null)web.onPause();}
     private void load(){if(destroyed||loaded||web==null)return;loaded=true;web.loadUrl(ORIGIN+(legacyTests?"/index.html":"/studio/index.html"));}
     private WebResourceResponse blocked(){return new WebResourceResponse("text/plain","UTF-8",403,"Blocked",Collections.singletonMap("Cache-Control","no-store"),new ByteArrayInputStream(new byte[0]));}
@@ -629,6 +702,13 @@ public class MainActivity extends Activity {
                 JSONObject m=new JSONObject(message);long id=m.getLong("id");String op=m.getString("op");JSONObject a=m.optJSONObject("args");if(a==null)a=new JSONObject();final JSONObject args=a;
                 if(destroyed)return;
                 if(op.startsWith("workspace")){runOnUiThread(()->workspaceOperation(EditorSession.this,id,op,args));return;}
+                if(op.equals("takeOpenRequests")||op.equals("matchRecentSource")){
+                    try{io.execute(()->{if(destroyed)return;
+                        if(op.equals("takeOpenRequests"))takeOpenRequests(id);
+                        else matchRecentSource(id,args.optString("id",""));
+                    });}catch(RejectedExecutionException closing){reply(id,null,"앱을 닫는 중이에요.");}
+                    return;
+                }
                 if(op.equals("startPrint")){runOnUiThread(()->startPrint(id,args));return;}
                 if(op.startsWith("printPage")){receivePrintPage(id,op,args);return;}
                 if(op.equals("cancelScan")){scanStop.set(true);reply(id,true,null);return;}
@@ -715,16 +795,6 @@ public class MainActivity extends Activity {
             case "recentOpen":return recentOpen(a);
             case "recentRemove": {String id=a.getString("id");if(!HostState.validRecentId(id))throw new IOException("최근 문서 ID가 올바르지 않아요.");PrivateStateStore shared=state();synchronized(shared){shared.delete(RECENT,id);releaseDroppedRecents(shared);}return true;}
             case "recentClear": {PrivateStateStore shared=state();synchronized(shared){shared.clear(RECENT);releaseDroppedRecents(shared);}return true;}
-            case "takeOpenRequests": {
-                JSONObject out=obj("file",pendingOpen==null?JSONObject.NULL:pendingOpen,"skipped",skippedOpenRequests);
-                int skipped=skippedOpenRequests;
-                if(skipped>0)runOnUiThread(()->{if(isLive(this))toast("함께 전달받은 문서 "+skipped+"개는 열지 않았어요.");});
-                pendingOpen=null;skippedOpenRequests=0;return out;
-            }
-            case "discardOpenSelection":
-                selectedFiles.remove(a.getString("id"));
-                runOnUiThread(()->{if(isLive(this))toast("지금 문서를 그대로 두고 열지 않았어요.");});
-                return true;
             case "beginClipboardImage": {
                 if(sessions.upload!=null&&System.currentTimeMillis()-sessions.upload.started<120000)throw new IOException("저장 중이에요. 잠시 기다려 주세요.");
                 Upload u=new Upload();u.kind="clipimage";u.token=UUID.randomUUID().toString();u.length=a.getInt("length");
@@ -964,6 +1034,18 @@ public class MainActivity extends Activity {
             }
         }catch(Exception ignored){}
     }
+    private void matchRecentSource(long request,String id){
+        try{
+            if(!HostState.validRecentId(id)){reply(request,false,null);return;}
+            PrivateStateStore.Record record=state().get(RECENT,id);
+            if(record==null){reply(request,false,null);return;}
+            JSONObject meta=jsonOf(record.meta);String kind=meta.optString("kind","");
+            String uriKey=kind.equals("uri")?id:"";
+            String handle=kind.equals("path")?FileStore.sha(meta.getString("path").getBytes(StandardCharsets.UTF_8)):"";
+            if(uriKey.isEmpty()&&handle.isEmpty()){reply(request,false,null);return;}
+            runOnUiThread(()->matchOpenSource(this,uriKey,handle,matched->reply(request,matched,null)));
+        }catch(Exception|OutOfMemoryError unavailable){reply(request,false,null);}
+    }
     private Object recentOpen(JSONObject a)throws Exception {
         String id=a.getString("id");PrivateStateStore.Record record=state().get(RECENT,id);
         if(record==null)throw new IOException(HostState.coded("NotFound","최근 문서 목록에서 찾을 수 없어요."));
@@ -997,7 +1079,7 @@ public class MainActivity extends Activity {
         if(options.outWidth<1||options.outHeight<1||(long)options.outWidth*options.outHeight>25000000)throw new IOException("이미지 형식을 확인하지 못했거나 이미지가 너무 커요.");
     }
     private void validateDocument(byte[] bytes,String format)throws IOException {ExportStore.validateDocument(bytes,format);}
-    private JSONObject selectedRecord(String id,SelectedFile file)throws JSONException{return obj("id",id,"name",file.name,"folder","선택한 파일","size",file.size,"modified",0,"format",file.format,"mime",file.mime,"external",true);}
+    private JSONObject selectedRecord(String id,SelectedFile file)throws JSONException{return obj("id",id,"name",file.name,"folder","선택한 파일","size",file.size,"modified",0,"format",file.format,"mime",file.mime,"external",true,"uriKey",HostState.recentId("uri:"+file.uri));}
     private File writeAdditional(String target,byte[] bytes,String expectedSha,boolean replace)throws IOException {return new ExportStore(store).write(target,bytes,expectedSha,replace);}
     private void startPrint(long id,JSONObject args){
         if(!isLive(this))return;
@@ -1124,7 +1206,7 @@ public class MainActivity extends Activity {
             return result;
         });
         if(destroyed)throw new IOException("문서가 닫혔어요.");
-        File original=storageOriginal(file);if(original!=null)return record(original);
+        File original=storageOriginal(file);if(original!=null)return record(original).put("uriKey",HostState.recentId("uri:"+uri));
         String token=selectedFiles.register(uri.toString(),file);return selectedRecord(token,file);
     }
     /**
@@ -1185,7 +1267,7 @@ public class MainActivity extends Activity {
         result.put("folder",obj("found",files.size(),"added",fonts.list().size()-before,"failed",failed,"full",full,"hft",legacy));
         return result;
     }
-    /** VIEW / EDIT / SEND with a content:// document. Anything else (file:, http:, other actions) is refused with a visible message; the document opens as a read-only original. */
+    /** VIEW / EDIT / SEND with a content:// document. Keep just the latest request until Studio is ready. */
     private void handleIncoming(Intent intent){
         if(intent==null||!HostIntents.acceptableIncomingAction(intent.getAction()))return;
         Uri uri=intent.getData();
@@ -1193,13 +1275,35 @@ public class MainActivity extends Activity {
         if(uri==null)return;
         final Uri document=uri;
         if(!HostIntents.acceptableIncomingScheme(document.getScheme())){event("hostError",JSONObject.quote("이 방식으로 전달된 파일은 열 수 없어요. 파일 앱의 공유 또는 '연결 프로그램'을 사용해 주세요."));return;}
-        try{io.execute(()->{try{
+        try{io.execute(()->{
             if(destroyed)return;
-            JSONObject meta=registerSelection(document,"document",null);
-            if(pendingOpen!=null){selectedFiles.remove(pendingOpen.getString("id"));skippedOpenRequests++;}
-            pendingOpen=meta;
+            if(pendingOpen!=null)skippedOpenRequests++;
+            pendingOpen=document;
             event("openRequest",Boolean.TRUE);
-        }catch(OutOfMemoryError error){sessions.clear(this::releaseNewSource);event("hostError",JSONObject.quote("메모리가 부족해 파일을 열지 못했어요. 원본은 변경하지 않았어요."));}catch(Exception error){event("hostError",JSONObject.quote((error.getMessage()==null?"전달받은 파일을 열지 못했어요.":error.getMessage())+" (단계: 받은 파일 확인)"));}});}catch(RejectedExecutionException closing){}
+        });}catch(RejectedExecutionException closing){}
+    }
+    private void takeOpenRequests(long request){
+        Uri document=pendingOpen;int skipped=skippedOpenRequests;
+        pendingOpen=null;skippedOpenRequests=0;
+        if(document==null){replyOpenRequest(request,null,skipped);return;}
+        String uriKey=HostState.recentId("uri:"+document);
+        runOnUiThread(()->matchOpenSource(this,uriKey,"",matched->{
+            if(matched){replyOpenRequest(request,null,skipped);return;}
+            try{io.execute(()->{
+                if(destroyed)return;
+                try{
+                    JSONObject file=registerSelection(document,"document",null);
+                    String id=file.getString("id");
+                    runOnUiThread(()->matchOpenSource(this,uriKey,id,alreadyOpen->replyOpenRequest(request,alreadyOpen?null:file,skipped)));
+                }catch(OutOfMemoryError error){reply(request,null,"메모리가 부족해 전달받은 파일을 열지 못했어요.");}
+                catch(Exception error){reply(request,null,(error.getMessage()==null?"전달받은 파일을 열지 못했어요.":error.getMessage())+" (단계: 받은 파일 확인)");}
+            });}catch(RejectedExecutionException closing){reply(request,null,"앱을 닫는 중이에요.");}
+        }));
+    }
+    private void replyOpenRequest(long request,JSONObject file,int skipped){
+        if(skipped>0)runOnUiThread(()->{if(isLive(this))toast("함께 전달받은 문서 "+skipped+"개는 열지 않았어요.");});
+        try{reply(request,obj("file",file==null?JSONObject.NULL:file,"skipped",skipped),null);}
+        catch(JSONException invalid){reply(request,null,"전달받은 문서를 열지 못했어요.");}
     }
     private void pickerResult(int request,int result,Intent data){
         if(!isLive(this))return;
