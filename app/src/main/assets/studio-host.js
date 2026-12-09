@@ -22,7 +22,8 @@
     version: 1, enabled: workspaceCapable,
     newDocument: () => false,
     openDocument: () => false,
-    openRecent: id => workspace.enabled && request('matchRecentSource', {id}).catch(() => false),
+    // Only an explicit native `true` (this source is already open in a pane) consumes the command; anything else opens in place.
+    openRecent: async id => workspace.enabled && (await request('matchRecentSource', {id}).catch(() => false)) === true,
   };
   host.workspace = workspace;
   let sequence = 0, currentDialog = null, readyStudio = null, fontIntegration = null;

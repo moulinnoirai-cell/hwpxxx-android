@@ -204,6 +204,7 @@ class FakeNative {
         waiter.resolve(args.allow === true);
         return snapshot();
       }
+      case 'matchRecentSource': return false; // no pane holds the recent source: the command opens in place
       case 'takeOpenRequests': return {file: null, skipped: 0};
       case 'status': return {permission: true, connectedFolders: [], volumes: [{path: '/sdcard', name: '내장 저장공간'}], version: 'test'};
       case 'listDrafts': case 'recentList': return [];
@@ -402,8 +403,10 @@ withWorkspace('real Studio requests save confirmation and then opens the picker 
   const dispatch = id => view.page.evaluate(id => rhwpStudio.automation.execute(id, {}, {allowDialog: true}), id);
   for (const id of ['file:new-doc', 'file:open']) {
     assert.equal((await dispatch(id)).ok, true);
+    const prompt = await view.page.locator('.modal-overlay').first().innerText({timeout: 30000}).catch(error => 'no modal: ' + error.message);
     await view.page.locator('.modal-overlay').getByRole('button', {name: '취소'}).click();
-    assert.equal(await view.page.evaluate(() => rhwpStudio.android.getState().dirty), true);
+    const state = await view.page.evaluate(() => rhwpStudio.android.getState());
+    assert.equal(state.dirty, true, `${id} after cancel: ${JSON.stringify(state).slice(0, 400)} / prompt: ${String(prompt).replace(/\s+/g, ' ').slice(0, 200)}`);
   }
   assert.equal((await dispatch('file:open')).ok, true);
   await view.page.locator('.modal-overlay').getByRole('button', {name: '저장 안 함'}).click();
