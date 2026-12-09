@@ -396,7 +396,9 @@ withWorkspace('close hook rejects malformed or replayed tokens and preserves a d
 });
 
 withWorkspace('real Studio requests save confirmation and then opens the picker in the same realm', {target: 'studio'}, async (native, view) => {
-  await until(() => view.page.evaluate(() => rhwpStudio.android.getState().hasDocument), 'startup document');
+  // The startup blank document must finish initializing (its last step marks it clean) before typing, or the edit races that reset.
+  await view.page.waitForFunction(() => window.rhwpStudio?.android?.getState().hasDocument && !document.documentElement.classList.contains('rhwp-busy'), null, {timeout: 60000});
+  await view.page.waitForTimeout(1500);
   await view.page.locator('#scroll-container').click();
   await view.page.keyboard.type('keep');
   await until(() => view.page.evaluate(() => rhwpStudio.android.getState().dirty), 'dirty document');
