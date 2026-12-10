@@ -90,7 +90,7 @@ public class MainActivity extends Activity {
         if(Build.VERSION.SDK_INT>=33)getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,()->onBackPressed());
         try{
             workspaceRoots=volumeRoots();services=WorkspaceServices.acquire(getApplicationContext(),workspaceRoots);
-            recents=services.recentDocuments(recentPermissions(getContentResolver()),meta->jsonOf(meta).optString("uri",""));
+            recents=services.recentDocuments(recentPermissions(getContentResolver()),meta->new JSONObject(new String(meta,StandardCharsets.UTF_8)).optString("uri",""));
             workspaceState=new WorkspaceStateStore(new File(getFilesDir(),"workspace-state"));
             workspace=new WorkspaceModel();
             WorkspaceModel.State savedLayout=null;
@@ -168,6 +168,24 @@ public class MainActivity extends Activity {
         List<File> current=volumeRoots();services.refreshRoots(current);workspaceRoots=current;
         for(EditorSession editor:editors.values())editor.roots=current;
         return current;
+    }
+    private static WorkspaceServices.RecentPermissions recentPermissions(ContentResolver resolver){
+        return new WorkspaceServices.RecentPermissions(){
+            @Override public void takeRead(String uri){
+                resolver.takePersistableUriPermission(Uri.parse(uri),Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            }
+            @Override public List<WorkspaceServices.RecentGrant> persisted(){
+                List<WorkspaceServices.RecentGrant> grants=new ArrayList<>();
+                for(UriPermission permission:resolver.getPersistedUriPermissions()){
+                    Uri uri=permission.getUri();
+                    grants.add(new WorkspaceServices.RecentGrant(uri.toString(),DocumentsContract.isTreeUri(uri)));
+                }
+                return grants;
+            }
+            @Override public void releaseRead(String uri){
+                resolver.releasePersistableUriPermission(Uri.parse(uri),Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            }
+        };
     }
     private EditorSession activeEditor(){
         String active=workspace==null?null:workspace.activeId();
@@ -976,7 +994,7 @@ public class MainActivity extends Activity {
     // ---- encrypted private state: document history + recent documents (PrivateStateStore, AndroidKeystore AES-256-GCM key) ----
     private final String HISTORY="history";
     private PrivateStateStore state()throws IOException {return services.state();}
-    private static JSONObject jsonOf(byte[] bytes)throws Exception {return new JSONObject(new String(bytes,StandardCharsets.UTF_8));}
+    private JSONObject jsonOf(byte[] bytes)throws Exception {return new JSONObject(new String(bytes,StandardCharsets.UTF_8));}
     private Object historyList()throws Exception {
         PrivateStateStore store=state();JSONArray entries=new JSONArray();
         for(PrivateStateStore.Record record:store.list(HISTORY)){try{JSONObject meta=jsonOf(record.meta);meta.put("id",record.id);entries.put(meta);}catch(Exception unreadable){/* counted below via the store's corrupt counter */}}
@@ -1019,24 +1037,6 @@ public class MainActivity extends Activity {
             return meta.toString().getBytes(StandardCharsets.UTF_8);
         });
         return true;
-    }
-    private static WorkspaceServices.RecentPermissions recentPermissions(ContentResolver resolver){
-        return new WorkspaceServices.RecentPermissions(){
-            @Override public void takeRead(String uri){
-                resolver.takePersistableUriPermission(Uri.parse(uri),Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            }
-            @Override public List<WorkspaceServices.RecentGrant> persisted(){
-                List<WorkspaceServices.RecentGrant> grants=new ArrayList<>();
-                for(UriPermission permission:resolver.getPersistedUriPermissions()){
-                    Uri uri=permission.getUri();
-                    grants.add(new WorkspaceServices.RecentGrant(uri.toString(),DocumentsContract.isTreeUri(uri)));
-                }
-                return grants;
-            }
-            @Override public void releaseRead(String uri){
-                resolver.releasePersistableUriPermission(Uri.parse(uri),Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            }
-        };
     }
     private void matchRecentSource(long request,String id){
         try{
